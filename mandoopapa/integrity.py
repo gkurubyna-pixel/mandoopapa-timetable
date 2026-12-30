@@ -16,6 +16,8 @@ PROTECTED_GLOBS = (
     "mandu/**/*.py",
     "mandu/stem/data/*.json",
     "mandoopapa/runner.py",
+    "mandoopapa/engine_bridge.py",
+    "mandoopapa/gui_bridge.py",
     "mandoopapa/integrity.py",
     "mandoopapa/verify/*.py",
 )

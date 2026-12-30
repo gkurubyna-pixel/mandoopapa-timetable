@@ -11,4 +11,5 @@
 - 명령줄 도구 `python -m mandoopapa`: `doctor`, `check-engine`, `demo`, `solve`, `verify`, `report`, `gui`.
 - 엔진 무결성 검사(`ENGINE_MANIFEST.json`)와 엔진과 따로 짠 결과 검증기(`mandoopapa/verify`, H0 검증 불가·H1~H6).
 - 엔진 회귀 시험(`tests/engine/`, 92개)과 검증기 시험(일부러 망가뜨린 결과 수십 종).
-- Windows·macOS 설치·실행 스크립트.
+- 시간표 화면의 계산 단추도 판만두 알고리즘을 쓰도록 연결(`gui_bridge`, `engine_bridge`).
+- Windows·macOS 설치·실행 스크립트(파이썬 3.11~3.14, 3.12 권장).

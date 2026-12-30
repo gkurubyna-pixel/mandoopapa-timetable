@@ -67,6 +67,9 @@ def cmd_doctor(args):
         print(f"엔진: 공식 배포판과 같음 ({result['engine']})")
     else:
         print(integrity.notice(result))
+        if result["error"] or result["missing"]:        # 엔진 파일이 없으면 돌지 않는다(고친 것은 알리기만)
+            print("  [문제] 엔진 파일이 빠졌거나 목록을 읽지 못했습니다. 배포판을 다시 내려받아 푸세요.")
+            bad += 1
     work = runner.default_workdir()
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -132,7 +135,8 @@ def cmd_solve(args):
         return 2
     workdir = Path(args.workdir).resolve() if args.workdir else None
     got, folder = _step("timetable.solve", {"manduy": str(src), "semester": args.semester, "seconds": args.seconds,
-                                            "mode": args.mode}, cores=args.cores, workdir=workdir)
+                                            "mode": args.mode, "legacy_mode": args.mode if args.mode != "compare" else None},
+                        cores=args.cores, workdir=workdir)
     final = got.get("file")
     print(f"\n작업 폴더: {folder}")
     if not final:
@@ -177,7 +181,7 @@ def cmd_report(args):
     logs = sorted(work.glob("**/실행기록.txt"), key=lambda p: p.stat().st_mtime) if work.is_dir() else []
     if logs:
         last = logs[-1]
-        lines += ["", f"## 마지막 작업: {last.parent.name}"]
+        lines += ["", "## 마지막 작업"]
         try:
             answer = json.loads((last.parent / "결과.json").read_text(encoding="utf-8"))
             lines.append(f"- 성공: {answer.get('ok')} · 종류: {answer.get('kind', '')}")
@@ -185,7 +189,10 @@ def cmd_report(args):
             lines.append("- 결과.json 없음")
         kept = []
         for l in last.read_text(encoding="utf-8", errors="replace").splitlines():
-            if l.startswith(("#", "[진행률]", "Traceback", "  File ")):
+            if l.startswith("  File "):
+                m = re.match(r'  File "(.+?)", line (\d+)(.*)', l)
+                kept.append(f'  File "{Path(m.group(1)).name}", line {m.group(2)}{m.group(3)}' if m else "  File (경로 생략)")
+            elif l.startswith(("#", "[진행률]", "Traceback")):
                 kept.append(_hide_paths(l))
             elif re.match(r"^\w*(Error|Exception)\b", l):      # 오류 메시지에는 이름이 들어갈 수 있어 종류만 남긴다
                 kept.append(l.split(":", 1)[0] + ": (내용 생략)")
@@ -207,6 +214,8 @@ def cmd_gui(args):
         print(f"화면을 띄우려면 PySide6가 필요합니다.\n  {sys.executable} -m pip install -r requirements-gui.txt\n  또는 scripts/install 을 다시 실행하세요.")
         return 2
     _print_engine_notice()
+    if args.program == "timetable":         # 계산 단추가 판만두 알고리즘을 타도록 연결해서 띄운다
+        return subprocess.call([sys.executable, "-B", str(ROOT / "mandoopapa" / "gui_bridge.py")], cwd=str(ROOT))
     return subprocess.call([sys.executable, str(ROOT / GUI[args.program])], cwd=str(ROOT))
 
 

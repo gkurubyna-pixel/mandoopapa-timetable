@@ -4,7 +4,7 @@
 Windows와 macOS에서 돌아갑니다.
 
 - 정원시수 계산기 1.4, 반편성·이동수업 5.0, 시간표 만들기 4.0을 그대로 담았습니다.
-- 시간표는 판만두 알고리즘(벌점 D_clean-1)으로 만듭니다.
+- 시간표는 판만두 알고리즘(벌점 D_clean-1, 빠른 시작, 블록 교환, 합 수선)으로 만듭니다. 화면(`gui timetable`)과 명령줄 모두 같습니다.
 - 결과는 엔진과 따로 짠 검증기로 한 번 더 셉니다. 교사 중복, 반 중복, 시수 불일치가 하나라도 있으면 실패로 알립니다.
 - 사용법 영상: (준비 중)
 
@@ -26,7 +26,7 @@ Windows와 macOS에서 돌아갑니다.
 ```
 python -m mandoopapa doctor                 # 설치 점검
 python -m mandoopapa demo                   # 가상 학교로 끝까지 해 보기
-python -m mandoopapa gui timetable          # 원본 화면(sisu / placement / timetable)
+python -m mandoopapa gui timetable          # 화면(sisu / placement / timetable). 시간표 계산은 판만두 알고리즘
 python -m mandoopapa solve 시간표.manduy --semester 1 --seconds 1800
 python -m mandoopapa verify 시간표.manduy    # 결과 검증
 python -m mandoopapa report                 # 문제 신고용 보고서(이름은 넣지 않음)

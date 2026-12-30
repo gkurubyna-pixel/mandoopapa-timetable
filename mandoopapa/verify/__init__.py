@@ -5,6 +5,7 @@
 
 HARD 위반(H*)은 검증 실패, 보고 항목(report)은 참고용이다.
 H0은 구조가 깨져 검증 자체를 할 수 없다는 뜻이다.
+E1은 엔진이 확정하지 않은 결과(미확정·부적합 판정·입력 변경 뒤 미재계산)다.
 """
 
 import base64
@@ -19,6 +20,10 @@ _SLOT = re.compile(r'^([월화수목금])\s*(\d+)교시$')
 _LESSON = re.compile(r'^(.+)\(([^()]*)\)$')
 _TSHIFT = re.compile(r'^(\d+)\s*-\s*(\d+)\s+(.+)$')
 _TROOM = re.compile(r'^(\d+)\s*-\s*(\d+)$')
+_CLS = re.compile(r'^(\d+)\s*-\s*(\d+)$')
+_MEETING_CODE = re.compile(r'^Z[A-Z]?$')
+_MEETING_ROW_MARKS = ('회의', '회의 코드', '')
+_SLOTISH = re.compile(r'^[월화수목금]\s*\d')
 
 
 class BadInput(Exception):
@@ -26,41 +31,68 @@ class BadInput(Exception):
 
 
 def _book(data_b85, what):
-    """b85 문자열 -> openpyxl Workbook (빈 문자열이면 None). 해독 실패는 BadInput."""
+    """b85 문자열 -> openpyxl Workbook (빈 문자열이면 None). 해독 실패는 BadInput.
+
+    data_only=True로 읽어 수식 셀도 계산값으로 본다."""
     if not data_b85:
         return None
     try:
-        return load_workbook(io.BytesIO(base64.b85decode(data_b85)))
+        return load_workbook(io.BytesIO(base64.b85decode(data_b85)),
+                             data_only=True)
     except Exception as exc:
         raise BadInput(f'{what}을(를) 해독할 수 없습니다: {exc}') from None
 
 
 def _slots(ws):
-    """시트 1행에서 '월 3교시' 형태 열을 찾아 ([(열, 요일, 교시)], 중복 라벨) 반환."""
-    out, seen, dups = [], set(), []
+    """시트 1행에서 '월 3교시' 형태 열을 찾는다.
+
+    반환: ([(열, 요일, 교시)], 중복 라벨, 형식 오류 라벨)
+    교시처럼 보이는데 완전한 '요일 N교시' 꼴이 아닌 빈 칸 아닌 머리글은
+    형식 오류로 올린다(빈 머리글·일반 머리글은 그냥 지나친다).
+    """
+    out, seen, dups, bad = [], set(), [], []
     for row in ws.iter_rows(min_row=1, max_row=1, values_only=True):
         for i, v in enumerate(row):
-            if isinstance(v, str):
-                m = _SLOT.match(v.strip())
-                if m:
-                    key = (m.group(1), int(m.group(2)))
-                    if key in seen:
-                        dups.append(v.strip())
-                        continue
-                    seen.add(key)
-                    out.append((i, m.group(1), int(m.group(2))))
-    return out, dups
+            if not isinstance(v, str) or not v.strip():
+                continue
+            text = v.strip()
+            m = _SLOT.match(text)
+            if m:
+                key = (m.group(1), int(m.group(2)))
+                if key in seen:
+                    dups.append(text)
+                    continue
+                seen.add(key)
+                out.append((i, m.group(1), int(m.group(2))))
+            elif '교시' in text or _SLOTISH.match(text):
+                bad.append(text)
+    return out, dups, bad
 
 
-def _cellmap(ws):
-    """반시간표류 시트 -> ({학급: {(요일,교시): 값}}, 중복 학급 행, 중복 교시 머리글)."""
-    slots, dup_labels = _slots(ws)
-    table, dups = {}, []
+def _cellmap(ws, class_labels=True):
+    """반시간표류 시트 -> ({행 라벨: {(요일,교시): 값}}, 중복 행, 중복 교시,
+    형식 오류 행, 형식 오류 교시 머리글).
+
+    class_labels=True면 A열을 '학년-반' 라벨로, False면 교사 이름 행으로
+    읽는다. 빈 칸이 아닌 A열 값이 행 라벨로 읽히지 않으면 형식 오류다.
+    """
+    slots, dup_labels, bad_labels = _slots(ws)
+    table, dups, bad_rows = {}, [], []
     for row in ws.iter_rows(min_row=2, values_only=True):
-        cls = row[0] if row else None
-        if not isinstance(cls, str) or '-' not in cls:
+        first = row[0] if row else None
+        if first is None or (isinstance(first, str) and not first.strip()):
             continue
-        key = cls.strip()
+        if class_labels:
+            text = str(first).strip()
+            if not _CLS.match(text):
+                bad_rows.append(text)
+                continue
+            key = text
+        else:
+            if not isinstance(first, str):
+                bad_rows.append(str(first))
+                continue
+            key = first.strip()
         if key in table:
             dups.append(key)
             continue
@@ -70,14 +102,18 @@ def _cellmap(ws):
             if v is not None and str(v).strip() != '':
                 cells[(day, per)] = str(v).strip()
         table[key] = cells
-    return table, dups, dup_labels
+    return table, dups, dup_labels, bad_rows, bad_labels
 
 
 def _int(v):
+    """엑셀 값을 정수로. 불리언·정수가 아닌 소수('3.5', 3.5)는 거절한다."""
+    if isinstance(v, bool):
+        return None
     try:
-        return int(v)
+        f = float(v)
     except (TypeError, ValueError):
         return None
+    return int(f) if f.is_integer() else None
 
 
 def _input_subjects(wb):
@@ -86,9 +122,11 @@ def _input_subjects(wb):
     행 = (학년, 과목, 학점, 반, 이동여부, [(교사, 시수), ...])
     엔진이 쓰는 열(A..N: 학년·교과·과목·학점·반·이동수업·교사1..4·시수1..4)만 읽고
     그 오른쪽에 더 있는 열(비고 등)은 무조건 무시한다. 교사·시수 짝은 머리글
-    이름으로 찾는다. 과목이 적힌 행에서 학년·반·학점·시수를 정수로 읽을 수 없으면
-    그 행은 형식 오류(H0)로 올리고 조용히 넘기지 않는다.
-    교사 칸은 쉼표로만 나눈다(반시간표·교사시간표와 같은 규칙).
+    이름으로 찾는다(머리글 비교는 공백을 덜어 한다). 과목 칸이 빈 칸(공백만
+    있는 칸 포함)인 행은 교과표 행이 아니다. 과목이 적힌 행에서 학년·반·학점·
+    시수를 정수로 읽을 수 없거나 1보다 작으면, 교사를 적었는데 시수를 비웠으면
+    그 행은 형식 오류(H0)로 올리고 조용히 넘기지 않는다. 교사 칸은 쉼표로만
+    나눈다(반시간표·교사시간표와 같은 규칙).
     """
     rows, seen, dups, bad = [], set(), [], []
     for ws in wb.worksheets:
@@ -112,39 +150,52 @@ def _input_subjects(wb):
                 pairs.append((labels.index(t_name), labels.index(h_name)))
         for r in ws.iter_rows(min_row=2, values_only=True):
             r = list(r[:14]) + [None] * 14
-            if r[2] is None:            # 과목이 없는 행은 교과표 행이 아니다
-                continue
+            if r[2] is None or str(r[2]).strip() == '':
+                continue          # 과목이 빈 칸(공백만)인 행은 교과표 행이 아니다
             subject = str(r[2]).strip()
             ok = True
-            grade, credit, cls = _int(r[0]), _int(r[3]), _int(r[4])
-            if grade is None:
-                bad.append(f'{ws.title} 시트 {subject} 행: 학년 값을 정수로 '
-                           f'읽을 수 없습니다 ({r[0]!r}).')
-                ok = False
-            if credit is None:
-                bad.append(f'{ws.title} 시트 {subject} 행: 학점을 정수로 '
-                           f'읽을 수 없습니다 ({r[3]!r}).')
-                ok = False
-            if cls is None:
-                bad.append(f'{ws.title} 시트 {subject} 행: 반 값을 정수로 '
-                           f'읽을 수 없습니다 ({r[4]!r}).')
-                ok = False
+
+            def need(value, what):
+                n = _int(value)
+                if n is None:
+                    bad.append(f'{ws.title} 시트 {subject} 행: {what}을(를) '
+                               f'정수로 읽을 수 없습니다 ({value!r}).')
+                    return None, False
+                if n < 1:
+                    bad.append(f'{ws.title} 시트 {subject} 행: {what}은(는) '
+                               f'1 이상이어야 합니다 ({value!r}).')
+                    return n, False
+                return n, True
+
+            grade, ok1 = need(r[0], '학년')
+            credit, ok2 = need(r[3], '학점')
+            cls, ok3 = need(r[4], '반')
+            ok = ok1 and ok2 and ok3
             moving = str(r[5]).strip() if r[5] else ''
             teachers = []
             for ti, hi in pairs:
-                if r[ti] is None or str(r[ti]).strip() == '':
+                t_cell = r[ti]
+                t_named = t_cell is not None and str(t_cell).strip() != ''
+                h_cell = r[hi]
+                if not t_named:
+                    if h_cell is not None and str(h_cell).strip() != '':
+                        bad.append(f'{ws.title} 시트 {subject} 행: 교사 없이 '
+                                   f'시수만 적혀 있습니다 (시수 {h_cell!r}).')
+                        ok = False
                     continue
-                if r[hi] is None or str(r[hi]).strip() == '':
-                    for name in _teachers_in(r[ti]):
-                        teachers.append((name, 0))
-                    continue
-                hours = _int(r[hi])
-                if hours is None:
-                    bad.append(f'{ws.title} 시트 {subject} 행: 시수를 정수로 '
-                               f'읽을 수 없습니다 (교사 {r[ti]!r}, 시수 {r[hi]!r}).')
+                if h_cell is None or str(h_cell).strip() == '':
+                    bad.append(f'{ws.title} 시트 {subject} 행: 교사를 적었으면 '
+                               f'시수도 함께 입력해야 합니다 (교사 {t_cell!r}).')
                     ok = False
                     continue
-                for name in _teachers_in(r[ti]):
+                hours = _int(h_cell)
+                if hours is None or hours < 1:
+                    bad.append(f'{ws.title} 시트 {subject} 행: 시수는 1 이상의 '
+                               f'정수여야 합니다 (교사 {t_cell!r}, '
+                               f'시수 {h_cell!r}).')
+                    ok = False
+                    continue
+                for name in _teachers_in(t_cell):
                     teachers.append((name, hours))
             if not ok:
                 continue
@@ -157,29 +208,68 @@ def _input_subjects(wb):
 
 
 def _moving_codes(wb):
-    """이동수업 시트 -> ({코드: 정보}, 중복 코드 정의)."""
-    codes, dups = {}, []
+    """이동수업 시트 -> ({(학년, 코드): 정보}, 중복 (학년, 코드), [형식 오류]).
+
+    정보 = {'grade': 학년, 'credit': 학점, 'classes': [반], 'teachers': {분반: [교사]}}
+    교사N 열은 그대로 N분반이다(중간에 빈 칸이 있어도 분반 번호는 유지).
+    회의 코드(Z, ZA~ZZ) 행과 육아시간(Y) 행은 이동수업 정의가 아니므로 건너뛴다.
+    학년·학점·참여 반을 정수로 읽을 수 없으면 예외 대신 형식 오류(H0)로 올린다.
+    """
+    codes, dups, bad = {}, [], []
     if '이동수업' not in wb.sheetnames:
-        return codes, dups
+        return codes, dups, bad
     for r in wb['이동수업'].iter_rows(min_row=2, values_only=True):
         r = list(r) + [None] * 8
+        code = str(r[2]).strip() if r[2] is not None else ''
+        mark = str(r[3]).strip() if r[3] is not None else ''
+        if code.upper() == 'Y':
+            continue                        # 육아시간 예약 행
+        if _MEETING_CODE.match(code.upper()) and mark in _MEETING_ROW_MARKS:
+            continue                        # 회의 전용 행
+        if r[0] is None and r[2] is None:
+            continue
         if r[0] is None or r[2] is None:
             continue
-        code = str(r[2]).strip()
-        if code in codes:
-            dups.append(code)
-            continue
-        classes = [int(x) for x in str(r[3]).replace(' ', '').split(',') if x]
-        teachers = []
-        for x in r[4:]:
-            if x is not None and str(x).strip() != '':
-                teachers.extend(_teachers_in(x))
+        key_code = code
         grade = _int(r[0])
-        if grade is None:
+        if grade is None or grade < 1:
+            bad.append(f'이동수업 시트 {key_code} 행: 학년을 1 이상의 정수로 '
+                       f'읽을 수 없습니다 ({r[0]!r}).')
             continue
-        codes[code] = {'grade': grade, 'credit': _int(r[1]) or 0,
-                       'classes': classes, 'teachers': teachers}
-    return codes, dups
+        credit = _int(r[1])
+        if credit is None or credit < 1:
+            bad.append(f'이동수업 시트 {grade}학년 {key_code} 행: 학점을 '
+                       f'1 이상의 정수로 읽을 수 없습니다 ({r[1]!r}).')
+            continue
+        classes, ok = [], True
+        for x in str(r[3]).replace(' ', '').split(',') if r[3] is not None else []:
+            if not x:
+                continue
+            n = _int(x)
+            if n is None or n < 1:
+                bad.append(f'이동수업 시트 {grade}학년 {key_code} 행: 참여 반을 '
+                           f'정수로 읽을 수 없습니다 ({x!r}).')
+                ok = False
+                break
+            classes.append(n)
+        if not ok:
+            continue
+        if not classes:
+            bad.append(f'이동수업 시트 {grade}학년 {key_code} 행: 참여 반이 '
+                       f'비어 있습니다.')
+            continue
+        key = (grade, key_code)
+        if key in codes:
+            dups.append(key)
+            continue
+        teachers = {}                       # 분반 번호 -> [교사]
+        for i, x in enumerate(r[4:]):
+            if x is None or str(x).strip() == '':
+                continue
+            teachers[i + 1] = _teachers_in(x)
+        codes[key] = {'grade': grade, 'credit': credit,
+                      'classes': classes, 'teachers': teachers}
+    return codes, dups, bad
 
 
 def _section_subjects(wb):
@@ -216,6 +306,37 @@ def _teacher_rows(ws):
     return names, dups
 
 
+def _term_settings(t):
+    """.manduy 학기 항목에서 설정 관련 값을 모은다(없으면 빈 값)."""
+    settings = t.get('settings') if isinstance(t.get('settings'), dict) else {}
+    block_labels = {str(x).strip() for x in (settings.get('block_labels') or [])
+                   if isinstance(x, str) and x.strip()}
+    block_labels |= {'수업없음'}
+    meeting_names = {'육아', '회의'}
+    for m in settings.get('meetings') or []:
+        if isinstance(m, dict) and isinstance(m.get('name'), str) and m['name'].strip():
+            meeting_names.add(m['name'].strip())
+    roster_names = set()
+    for r in t.get('roster') or []:
+        if isinstance(r, dict) and isinstance(r.get('name'), str):
+            roster_names.add(r['name'].strip())
+    return settings, block_labels, meeting_names, roster_names
+
+
+def _move_locks(fix_wb):
+    """고정배치 통합 문서의 '이동잠금' 시트 -> {(학년, 요일, 교시)} 잠금 칸."""
+    locks = set()
+    if fix_wb is None or '이동잠금' not in fix_wb.sheetnames:
+        return locks
+    for row in fix_wb['이동잠금'].iter_rows(min_row=2, values_only=True):
+        r = list(row) + [None] * 3
+        g, d, p = _int(r[0]), r[1], _int(r[2])
+        if g is None or not isinstance(d, str) or p is None:
+            continue
+        locks.add((g, d.strip(), p))
+    return locks
+
+
 def _verify_term(t, term_id):
     out = {'checked': False, 'violations': [], 'report': {}, 'engine_verdict': ''}
     res = _book(t.get('result_bytes'), f'{term_id}학기 결과(result_bytes)')
@@ -230,6 +351,25 @@ def _verify_term(t, term_id):
 
     inp_wb = _book(t.get('subjects'), f'{term_id}학기 입력 교과표(subjects)')
     fix_wb = _book(t.get('table'), f'{term_id}학기 고정배치(table)')
+
+    # --- 엔진 확정 여부(E1): 검증 나머지와 무관하게 먼저 올린다 ---
+    if '최종검증' in res.sheetnames:
+        v = res['최종검증'].cell(row=1, column=1).value
+        out['engine_verdict'] = str(v) if v is not None else ''
+    if t.get('result_unconfirmed'):
+        add('E1', '-', '엔진이 확정하지 않은 결과 '
+                       '(학생 개인 시간표 검증 실패: result_unconfirmed)')
+    if '부적합' in out['engine_verdict']:
+        add('E1', '-', '엔진이 확정하지 않은 결과 '
+                       f'(엔진 최종 판정에 "부적합": {out["engine_verdict"]})')
+    if t.get('moves_dirty'):
+        add('E1', '-', '입력이 바뀐 뒤 다시 계산하지 않은 결과 (moves_dirty)')
+    sig = t.get('result_signature')
+    if isinstance(sig, str) and sig.startswith('stale'):
+        add('E1', '-', '입력이 바뀐 뒤 다시 계산하지 않은 결과 '
+                       f'(result_signature: {sig})')
+
+    settings, block_labels, meeting_names, roster_names = _term_settings(t)
 
     # --- 구조 점검: 없으면 검증 불가(H0) ---
     structural = []
@@ -248,9 +388,10 @@ def _verify_term(t, term_id):
     elif 'Sheet1' not in fix_wb.sheetnames:
         h0('입력 고정배치(table)에 Sheet1이 없습니다.')
 
-    ct, dup_cls, dup_hdr_ct = ({}, [], [])
+    ct, dup_cls, dup_hdr_ct, bad_cls_ct, bad_hdr_ct = ({}, [], [], [], [])
     if '반시간표' in res.sheetnames:
-        ct, dup_cls, dup_hdr_ct = _cellmap(res['반시간표'])
+        ct, dup_cls, dup_hdr_ct, bad_cls_ct, bad_hdr_ct = \
+            _cellmap(res['반시간표'])
     inp_rows, dup_input, bad_input = ([], [], [])
     if inp_wb is not None:
         inp_rows, dup_input, bad_input = _input_subjects(inp_wb)
@@ -258,29 +399,45 @@ def _verify_term(t, term_id):
             h0('입력 교과표(subjects)에서 교과표 시트(학년/과목/이동수업 머리글)를 찾을 수 없습니다.')
     for detail in bad_input:
         h0(f'입력 교과표 형식 오류: {detail}')
-    codes, dup_codes = ({}, [])
+    codes, dup_codes, bad_codes = ({}, [], [])
     if inp_wb is not None:
-        codes, dup_codes = _moving_codes(inp_wb)
+        codes, dup_codes, bad_codes = _moving_codes(inp_wb)
+    for detail in bad_codes:
+        h0(f'입력 이동수업 시트 형식 오류: {detail}')
     for name in dup_cls:
         h0(f'반시간표에 같은 학급 행이 둘 이상 있습니다 ({name}).')
+    for name in bad_cls_ct:
+        h0(f'반시간표에 학년-반 꼴이 아닌 빈 칸 아닌 행이 있습니다 ({name}).')
     for label in dup_hdr_ct:
         h0(f'반시간표 머리글에 같은 교시가 둘 이상 있습니다 ({label}).')
+    for label in bad_hdr_ct:
+        h0(f'반시간표 머리글에 교시 형식이 아닌 값이 있습니다 ({label}).')
     if '교사시간표' in res.sheetnames:
-        _, dup_ts, dup_hdr_ts = _cellmap(res['교사시간표'])
+        _, dup_ts, dup_hdr_ts, bad_ts_rows, bad_hdr_ts = \
+            _cellmap(res['교사시간표'], class_labels=False)
         _ts_names, dup_teachers = _teacher_rows(res['교사시간표'])
-        _slots_ts, _ = _slots(res['교사시간표'])
+        for name in bad_ts_rows:
+            h0(f'교사시간표에 교사 이름이 아닌 빈 칸 아닌 행이 있습니다 ({name}).')
         for name in dup_teachers:
             h0(f'교사시간표에 같은 교사 행이 둘 이상 있습니다 ({name}).')
         for label in dup_hdr_ts:
             h0(f'교사시간표 머리글에 같은 교시가 둘 이상 있습니다 ({label}).')
+        for label in bad_hdr_ts:
+            h0(f'교사시간표 머리글에 교시 형식이 아닌 값이 있습니다 ({label}).')
     if fix_wb is not None and 'Sheet1' in fix_wb.sheetnames:
-        _fix_ct, dup_fix_cls, dup_fix_hdr = _cellmap(fix_wb['Sheet1'])
+        _fix_ct, dup_fix_cls, dup_fix_hdr, bad_fix_rows, bad_fix_hdrs = \
+            _cellmap(fix_wb['Sheet1'])
         for cls in dup_fix_cls:
             h0(f'고정배치 Sheet1에 같은 학급 행이 둘 이상 있습니다 ({cls}).')
+        for name in bad_fix_rows:
+            h0(f'고정배치 Sheet1에 학년-반 꼴이 아닌 빈 칸 아닌 행이 있습니다 ({name}).')
         for label in dup_fix_hdr:
             h0(f'고정배치 머리글에 같은 교시가 둘 이상 있습니다 ({label}).')
-    for code in dup_codes:
-        h0(f'입력 이동수업 시트에 같은 코드 정의가 둘 이상 있습니다 ({code}).')
+        for label in bad_fix_hdrs:
+            h0(f'고정배치 머리글에 교시 형식이 아닌 값이 있습니다 ({label}).')
+    for key in dup_codes:
+        h0(f'입력 이동수업 시트에 같은 (학년, 코드) 정의가 둘 이상 있습니다 '
+           f'({key[0]}학년 {key[1]}).')
     for key in dup_input:
         h0(f'입력 교과표에 같은 (학년, 반, 과목) 행이 둘 이상 있습니다 '
            f'({key[0]}학년 {key[1]}반 {key[2]}).')
@@ -300,10 +457,9 @@ def _verify_term(t, term_id):
                 h0(f'grade_periods[{gkey!r}]의 {day!r} 교시 수가 1 이상의 정수가 아닙니다.')
     grades_seen = set()
     for cls in ct:
-        try:
-            grades_seen.add(int(cls.split('-')[0]))
-        except (ValueError, IndexError):
-            continue
+        m = _CLS.match(cls)
+        if m:
+            grades_seen.add(int(m.group(1)))
     for grade in sorted(grades_seen):
         if str(grade) not in gp_all:
             h0(f'{grade}학년의 교시 수 설정(grade_periods)이 없습니다.')
@@ -314,16 +470,17 @@ def _verify_term(t, term_id):
         out['checked'] = True
         return out
 
-    # 결과 칸 분류: 일반수업 / 이동코드 / 창체 / 알 수 없음
+    # 결과 칸 분류: 일반수업 / 이동코드 / 창체·수업없음 / 알 수 없음
     known_subjects = {subject for _, subject, _, _, _, _ in inp_rows}
+    code_texts = {code for _, code in codes}
     normal = []   # (학급, 요일, 교시, 과목, [교사])
+    code_slots = defaultdict(lambda: defaultdict(set))  # (학년,코드) -> 슬롯 -> 학급들
     for cls, cells in ct.items():
-        try:
-            grade = int(cls.split('-')[0])
-        except (ValueError, IndexError):
-            continue
+        grade = int(_CLS.match(cls).group(1))
         gp = gp_all.get(str(grade), {})
         for (day, per), v in sorted(cells.items()):
+            if v in block_labels:                 # '수업없음' 등: 학년 교시 밖에도 허용
+                continue
             if day not in gp:                               # H5 없는 요일
                 add('H5', f'{day} {per}교시',
                     f'{cls}: 학년 교시 설정에 없는 요일 배치 ({v})')
@@ -335,7 +492,12 @@ def _verify_term(t, term_id):
                     f'{cls}: 학년 교시 한도({gp[day]}) 초과 배치 ({v})')
             if v == '창체':
                 continue
-            if v in codes:
+            if v in code_texts:
+                if (grade, v) in codes:
+                    code_slots[(grade, v)][(day, per)].add(cls)
+                else:
+                    add('H2', f'{day} {per}교시',
+                        f'{cls}: 이 학년에 정의되지 않은 이동 코드 ({v})')
                 continue
             m = _LESSON.match(v)
             if m:
@@ -356,23 +518,19 @@ def _verify_term(t, term_id):
     for cls, day, per, subject, teachers in normal:
         for name in teachers:
             usage[(name, day, per)].append(f'{cls} {subject}')
-    code_slots = defaultdict(lambda: defaultdict(set))  # 코드 -> 슬롯 -> 학급들
-    for cls, cells in ct.items():
-        for (day, per), v in cells.items():
-            if v in codes:
-                code_slots[v][(day, per)].add(cls)
-    for code in codes:
-        for (day, per) in code_slots[code]:
-            for name in codes[code]['teachers']:
-                usage[(name, day, per)].append(f'이동 {code}')
+    for (grade, code), slots in code_slots.items():
+        for (day, per) in slots:
+            for names in codes[(grade, code)]['teachers'].values():
+                for name in names:
+                    usage[(name, day, per)].append(f'이동 {code}')
     for (name, day, per), what in sorted(usage.items()):
         if len(what) > 1:
             add('H1', f'{day} {per}교시', f'{name} 교사 중복: ' + ', '.join(what))
 
     # H2 이동코드 무결성
-    for code, info in codes.items():
+    for (grade, code), info in codes.items():
         participants = {f"{info['grade']}-{c}" for c in info['classes']}
-        for (day, per), clss in sorted(code_slots[code].items()):
+        for (day, per), clss in sorted(code_slots[(grade, code)].items()):
             wrong = clss - participants
             missing = participants - clss
             if wrong:
@@ -382,13 +540,16 @@ def _verify_term(t, term_id):
             if missing:
                 add('H2', f'{day} {per}교시',
                     f'{code}: 참여 학급 누락 (' + ', '.join(sorted(missing)) + ')')
-        if len(code_slots[code]) != info['credit']:
-            add('H2', '-', f'{code}: 배치 시수 {len(code_slots[code])}'
+        if len(code_slots[(grade, code)]) != info['credit']:
+            add('H2', '-', f'{grade}학년 {code}: 배치 시수 '
+                          f'{len(code_slots[(grade, code)])}'
                           f'≠ 학점 {info["credit"]}')
 
     # H3 학급별 시수·교사 (입력의 일반(비이동) 행만, 교사별 시수까지)
     # 한 칸은 그 학급에게는 어디까지나 '수업 1시간'이다. 여러 교사를 적은 칸
     # (예: 공통수학1(수학3,가상수학))도 학급 합계에서는 1칸으로 센다.
+    # 공동수업 때문에 교사 시수 합이 학점보다 클 수 있으므로 합계 일치는
+    # 검사하지 않는다.
     inp = {}  # (학급, 과목) -> [학점, {교사: 시수}]
     for grade, subject, credit, cls, moving, teachers in inp_rows:
         if moving:
@@ -419,11 +580,55 @@ def _verify_term(t, term_id):
     for (cls, subject) in got_cells:  # 입력에 없는 일반수업
         add('H3', cls, f'입력에 없는 수업: {subject}')
 
-    # H4 고정 배치 유지
+    # H4 고정 배치 유지. 고정배치표(Sheet1) 칸은 엔진에서 다음을 뜻한다:
+    #   이동 코드 = 옮길 수 있는 초기 배치('이동잠금' 시트에 있는 칸만 제자리 고정),
+    #   창체·수업없음·블록 이름 = 그대로 유지,
+    #   과목명(또는 과목명(교사)) = 그 위치에 그 과목 고정,
+    #   교사 이름(쉼표 나열) = 그 학급·교시에 그 교사 배치 금지 표시.
     if fix_wb is not None and 'Sheet1' in fix_wb.sheetnames:
+        locks = _move_locks(fix_wb)
         for cls, cells in _cellmap(fix_wb['Sheet1'])[0].items():
+            grade = int(_CLS.match(cls).group(1))
             for (day, per), fixed in sorted(cells.items()):
                 got_v = ct.get(cls, {}).get((day, per), '')
+                if fixed in code_texts:
+                    # 이동 코드 초기 배치: 잠긴 칸만 제자리를 요구한다.
+                    if (grade, day, per) in locks and got_v != fixed:
+                        add('H4', f'{day} {per}교시',
+                            f'{cls}: 잠긴 이동 배치 불일치 '
+                            f'(기대 {fixed}, 실제 {got_v or "없음"})')
+                    continue
+                if fixed == '창체' or fixed in block_labels:
+                    if got_v != fixed:
+                        add('H4', f'{day} {per}교시',
+                            f'{cls}: 고정 배치 불일치 '
+                            f'(기대 {fixed}, 실제 {got_v or "없음"})')
+                    continue
+                fixed_subject = None
+                if fixed in known_subjects:
+                    fixed_subject = fixed
+                else:
+                    m = _LESSON.match(fixed)
+                    if m and m.group(1).strip() in known_subjects \
+                            and m.group(2).strip():
+                        fixed_subject = m.group(1).strip()
+                if fixed_subject is not None:
+                    # 과목 고정 칸: 결과에 그 과목이 그 칸에 있으면 된다.
+                    got_subject = None
+                    if got_v == fixed_subject:
+                        got_subject = fixed_subject
+                    else:
+                        mg = _LESSON.match(got_v)
+                        if mg and mg.group(1).strip() == fixed_subject:
+                            got_subject = fixed_subject
+                    if got_subject is None:
+                        add('H4', f'{day} {per}교시',
+                            f'{cls}: 고정 과목 불일치 '
+                            f'(기대 {fixed}, 실제 {got_v or "없음"})')
+                    continue
+                if all(name in roster_names
+                       for name in _teachers_in(fixed)) and _teachers_in(fixed):
+                    continue                     # 교사 배치금지 표시 칸은 배치가 아니다
                 if got_v != fixed:
                     add('H4', f'{day} {per}교시',
                         f'{cls}: 고정 배치 불일치 '
@@ -432,47 +637,73 @@ def _verify_term(t, term_id):
     # H6 교사시간표 정합성 (일반수업은 학급·과목까지, 이동수업은 슬롯에 더해
     # 학년·강의실·과목 내용까지 대조한다)
     ws = res['교사시간표']
-    slots_ts, _ = _slots(ws)
+    slots_ts, _, _ = _slots(ws)
     normal_at = defaultdict(set)   # (교사, 요일, 교시) -> {(학급, 과목)}
     for cls, day, per, subject, teachers in normal:
         for name in teachers:
             normal_at[(name, day, per)].add((cls, subject))
     moving_at = defaultdict(set)   # (교사, 요일, 교시) -> {코드}
-    for code in codes:
-        for (day, per) in code_slots[code]:
-            for name in codes[code]['teachers']:
-                moving_at[(name, day, per)].add(code)
+    for (grade, code), slots in code_slots.items():
+        for (day, per) in slots:
+            for names in codes[(grade, code)]['teachers'].values():
+                for name in names:
+                    moving_at[(name, day, per)].add(code)
     # 이동수업 칸의 기대 내용: 교사N = 그 코드의 N분반이므로, 분반과목표에서
     # 과목을 찾는다. 분반과목 정의가 없으면 학년만 검사한다.
     section_sub = _section_subjects(inp_wb) if inp_wb is not None else {}
-    expected = {}                  # (코드, 교사) -> (학년, 기대 과목 or None)
-    for code, info in codes.items():
-        for i, name in enumerate(info['teachers']):
-            expected[(code, name)] = (info['grade'],
-                                      section_sub.get((info['grade'], code, i + 1)))
+    expected = {}                  # (코드, 교사) -> [(학년, 기대 과목 or None)]
+    for (grade, code), info in codes.items():
+        for sec, names in info['teachers'].items():
+            subj = section_sub.get((grade, code, sec))
+            for name in names:
+                expected.setdefault((code, name), []).append((grade, subj))
     # 학년별 실제 강의실 목록(waves의 분반 room). 그 학년 정보가 없으면
     # 강의실 검사는 양의 정수 확인으로 물러난다.
     valid_rooms = defaultdict(set)
+    sec_by_teacher = defaultdict(list)   # (학년, 교사) -> [(차수 라벨, 분반, 실, 과목)]
     for wave in (t.get('waves') or []):
         if not isinstance(wave, dict):
             continue
         for sec in (wave.get('sections') or []):
-            if isinstance(sec, dict):
-                room = sec.get('room')
-                if isinstance(room, int) and not isinstance(room, bool):
-                    valid_rooms[wave.get('grade')].add(room)
+            if not isinstance(sec, dict):
+                continue
+            room = sec.get('room')
+            if isinstance(room, int) and not isinstance(room, bool):
+                valid_rooms[wave.get('grade')].add(room)
+            for td in (sec.get('teachers') or []):
+                name = td.get('teacher') if isinstance(td, dict) else None
+                if isinstance(name, str) and name.strip():
+                    sec_by_teacher[(wave.get('grade'), name.strip())].append(
+                        (str(wave.get('label') or ''), sec.get('room'),
+                         str(sec.get('subject') or '')))
+
+    def resolve_section(grade, name, subj, code):
+        """이동 칸의 (학년, 교사[, 과목])를 waves의 분반으로 좁힌다.
+        한 교사가 같은 과목의 여러 분반을 맡으면 좁히지 못한다(그때는
+        (코드, 과목)으로만 구분한다)."""
+        cands = sec_by_teacher.get((grade, name), [])
+        if subj:
+            filtered = [c for c in cands if c[2] == subj]
+            if filtered:
+                cands = filtered
+        if len(cands) == 1:
+            return ('분반', cands[0][0], cands[0][1])
+        return ('미특정', code, subj)
 
     def moving_matches(key, grade, subj):
         """교사시간표 이동 칸의 학년·과목이 코드 정의와 맞는지. 분반과목표에
-        과목이 정의되어 있으면 칸에도 그 과목이 적혀 있어야 한다."""
+        과목이 정의되어 있으면 칸에도 그 과목이 적혀 있어야 한다.
+        맞으면 짝이 되는 코드를 돌려준다."""
         for code in moving_at.get(key, ()):
-            want = expected.get((code, key[0]))
-            if want is None or want[0] != grade:
-                continue
-            if want[1] is not None and subj != want[1]:
-                continue
-            return True
-        return False
+            for want_grade, want_subj in expected.get((code, key[0]), ()):
+                if want_grade != grade:
+                    continue
+                if want_subj is not None and subj != want_subj:
+                    continue
+                return code
+        return None
+
+    room_claims = defaultdict(set)   # (학년, 실, 요일, 교시) -> {분반 신분}
 
     def check_moving_cell(key, day, per, name, grade, room, subj, text):
         """이동 칸 내용 점검: 학년은 코드의 학년, 강의실은 실제 강의실
@@ -484,11 +715,16 @@ def _verify_term(t, term_id):
         elif grade in valid_rooms and room not in valid_rooms[grade]:
             add('H6', f'{day} {per}교시',
                 f'{name}: 이동수업 칸의 강의실이 실제 강의실이 아닙니다 ({text})')
-        elif moving_matches(key, grade, subj):
-            actual.add(key)
         else:
-            what = f'{name}: 이동수업 칸 내용이 코드 정의와 맞지 않습니다 ({text})'
-            add('H6', f'{day} {per}교시', what)
+            code = moving_matches(key, grade, subj)
+            if code:
+                actual.add(key)
+                room_claims[(grade, room, day, per)].add(
+                    resolve_section(grade, name, subj, code))
+            else:
+                what = (f'{name}: 이동수업 칸 내용이 코드 정의와 맞지 '
+                        f'않습니다 ({text})')
+                add('H6', f'{day} {per}교시', what)
 
     actual = set()                 # (교사, 요일, 교시) — 교사시간표에 실제 있는 칸
     for row in ws.iter_rows(min_row=2, values_only=True):
@@ -501,6 +737,8 @@ def _verify_term(t, term_id):
                 if v is None or str(v).strip() == '':
                     continue
                 text = str(v).strip()
+                if text in meeting_names:
+                    continue          # 회의·육아 등 비수업 칸
                 key = (name, day, per)
                 m = _TSHIFT.match(text)
                 if m:                                      # 학급-강의실 + 과목
@@ -534,6 +772,16 @@ def _verify_term(t, term_id):
                 f'교사시간표에 이동수업 칸이 없음: {key[0]} ('
                 + ', '.join(sorted(cs)) + ')')
 
+    # H7 교실 중복: 같은 학년의 이동수업 분반 둘이 같은 요일·교시에 같은
+    # 강의실을 쓰면 안 된다. 분반 신분은 waves에서 좁히고, 좁히지 못하면
+    # 코드가 다를 때만 잡는다(같은 코드의 같은 과목 분반·공동수업은
+    # 구분할 수 없으므로 넘어간다).
+    for (grade, room, day, per), ids in sorted(room_claims.items()):
+        if len(ids) > 1:
+            add('H7', f'{day} {per}교시',
+                f'{grade}학년 {room}강의실을 같은 교시에 여러 이동수업 분반이 '
+                f'쓰고 있습니다 ({len(ids)}개 분반)')
+
     # 참고 보고: 교사별 최대 연속 교시, 6시간 이상 일수
     by_teacher = defaultdict(lambda: defaultdict(list))
     for (name, day, per) in usage:
@@ -554,9 +802,6 @@ def _verify_term(t, term_id):
         report[name] = {'max_consecutive': max_run, 'days_6plus': days6}
     out['report'] = {'teachers': report}
 
-    if '최종검증' in res.sheetnames:
-        v = res['최종검증'].cell(row=1, column=1).value
-        out['engine_verdict'] = str(v) if v is not None else ''
     out['checked'] = True
     return out
 

@@ -8,13 +8,15 @@ if not exist .venv\Scripts\python.exe (
   exit /b 1
 )
 set PYTHONUTF8=1
-if "%~1"=="" (
-  .venv\Scripts\python -B -m mandoopapa gui timetable
-) else (
-  .venv\Scripts\python -B -m mandoopapa %*
-)
-if errorlevel 1 (
-  echo 실행에 실패했습니다.
-  pause
-  exit /b 1
-)
+if "%~1"=="" goto :gui
+.venv\Scripts\python -B -m mandoopapa %*
+if errorlevel 1 goto :fail
+exit /b 0
+:gui
+.venv\Scripts\python -B -m mandoopapa gui timetable
+if errorlevel 1 goto :fail
+exit /b 0
+:fail
+echo 실행에 실패했습니다.
+pause
+exit /b 1

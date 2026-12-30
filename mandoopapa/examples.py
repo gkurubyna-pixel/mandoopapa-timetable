@@ -1,4 +1,4 @@
-"""시험용 가짜 학교. 2·3학년에 이동수업을 둘 수 있다. 실제 학교·학생 자료가 아니다."""
+"""가상 학교(demo용). 2·3학년에 이동수업을 둘 수 있다. 실제 학교·학생 자료가 아니다."""
 import json
 import random
 
@@ -85,50 +85,3 @@ class School:
         path = self.folder / f"학생_{grade}학년.xlsx"
         book.save(path)
         return path
-
-
-def lock_classes(path, class_of=None, min_fixed=0, fix_policy=None, joint=None):
-    """.mban의 학생 반, 최소 고정반 수, 고정반 허용·금지, 공통 편성 설정을 정해 놓는다.
-
-    class_of(학생 순서, 1학기 선택 과목) → 반. fix_policy: '허용' 또는 '금지'(모든 과목 묶음).
-    """
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    if class_of:
-        for i, student in enumerate(data["students"]):
-            student["new_class"], student["locked"] = class_of(i, student["electives"]["1"]), True
-    if min_fixed or fix_policy or joint:
-        op = {"kind": "전체 이동", "min_fixed": min_fixed}
-        if fix_policy:
-            op["fixpol"] = {"선택과목": fix_policy}
-        data["settings"]["joint"] = dict({"tables": {}, "ops": {f"{data['project_uid']}:{sem}": dict(op) for sem in "12"}}, **(joint or {}))
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-
-
-def rename_teachers(manduy, names=None):
-    """시간표 작업 파일(.manduy)의 교사 이름을 바꾼다(원본 프로그램의 이름 바꾸기 사용). 기본은 교사01, 교사02, … (T-008A: 시험 교사 표기 통일).
-
-    names: 원래 이름 순서대로 붙일 이름 목록 또는 '접두어{n:02d}' 꼴 형식 문자열.
-    """
-    from pathlib import Path
-    from mandu.stem import programs
-    m = programs.load("timetable")
-    m.backend()
-    annual = json.loads(Path(manduy).read_text(encoding="utf-8"))
-    for term in annual["terms"].values():
-        table, subjects = m.decode_books(term)
-        old = [t["name"] for t in term["roster"]]
-        fmt = names if isinstance(names, str) else "교사{n:02d}"
-        new = names if isinstance(names, list) else [fmt.format(n=i + 1) for i in range(len(old))]
-        temp = {o: f"임시교사{i:04d}" for i, o in enumerate(old)}
-        for step in (temp, dict(zip(temp.values(), new))):
-            for a, b in step.items():
-                m.rename_term_references(term, table, subjects, a, b)
-            for t in term["roster"]:
-                t["name"] = step.get(t["name"], t["name"])
-                t["placeholder_name"] = t["name"]
-        m.encode_books(term, table, subjects)
-    Path(manduy).write_text(json.dumps(annual, ensure_ascii=False), encoding="utf-8")
-    return manduy
-

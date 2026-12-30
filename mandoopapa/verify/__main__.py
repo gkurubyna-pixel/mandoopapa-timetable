@@ -38,16 +38,24 @@ def main(argv=None):
     if as_json:
         argv.remove('--json')
     if len(argv) != 1:
-        print('사용법: python -m mandoopapa.verify 파일.manduy [--json]')
+        msg = '사용법: python -m mandoopapa.verify 파일.manduy [--json]'
+        if as_json:
+            print(json.dumps({'ok': False, 'terms': {}, 'error': msg},
+                            ensure_ascii=False))
+        else:
+            print(msg)
         return 2
     result = verify_file(argv[0])
+    if as_json:
+        # --json 을 쓰면 오류·성공 어느 쪽이든 항상 JSON 하나만 출력한다.
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result['error']:
+            return 2
+        return 0 if result['ok'] else 1
     if result['error']:
         print(result['error'])
         return 2
-    if as_json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        _print_text(result)
+    _print_text(result)
     return 0 if result['ok'] else 1
 
 
