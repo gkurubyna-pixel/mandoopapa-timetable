@@ -12,7 +12,7 @@ Windows와 macOS에서 돌아갑니다.
 
 ## 설치
 
-파이썬 3.12가 필요합니다([python.org](https://www.python.org/downloads/)). 설치할 때 Windows에서는 "Add python.exe to PATH"를 켜세요.
+파이썬 3.12가 필요합니다([python.org](https://www.python.org/downloads/)). 3.11~3.14도 되지만 3.15 이상은 계산 엔진이 아직 지원하지 않습니다. 설치할 때 Windows에서는 "Add python.exe to PATH"를 켜세요.
 
 | | 설치 | 실행 |
 |---|---|---|

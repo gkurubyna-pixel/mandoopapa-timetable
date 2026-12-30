@@ -6,6 +6,7 @@
 
 | 증상 | 원인 | 고치는 법 |
 |---|---|---|
+| 라이브러리 설치에서 `No matching distribution found for ortools` | 파이썬이 3.15 이상이라 계산 엔진 설치 파일이 없음 | 파이썬 3.12를 설치하고 `scripts/install.*`을 다시 실행 |
 | `python`을 찾을 수 없음 | 파이썬이 없거나 PATH에 없음 | 파이썬 3.12를 다시 설치하고 "Add python.exe to PATH"를 켬 |
 | `No module named ortools` | 설치 스크립트를 안 돌렸거나 다른 파이썬으로 실행 | `scripts/install.*`을 다시 돌리고 `scripts/run.*`으로 실행 |
 | macOS에서 "확인되지 않은 개발자" | 내려받은 스크립트의 격리 표시 | 파일을 Control 누른 채 클릭 → 열기, 또는 터미널에서 `xattr -dr com.apple.quarantine 폴더` |
