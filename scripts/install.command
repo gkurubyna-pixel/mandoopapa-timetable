@@ -14,15 +14,15 @@ fail() {
   exit 1
 }
 
-# 계산 엔진(OR-Tools)이 지원하는 파이썬은 3.11~3.14다. 3.12를 먼저 찾는다.
+# 계산 엔진(OR-Tools)이 지원하는 파이썬은 3.12~3.14다(numpy는 3.12 이상). 3.12를 먼저 찾는다.
 # 다른 파이썬을 쓰려면: MANDOOPAPA_PYTHON=/경로/python3.12 scripts/install.command
-ok_version='import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)'
+ok_version='import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] <= (3, 14) else 1)'
 PY=""
-cands="${MANDOOPAPA_PYTHON:-} python3.12 python3.13 python3.11 python3.14"
+cands="${MANDOOPAPA_PYTHON:-} python3.12 python3.13 python3.14"
 for d in /opt/homebrew/bin /usr/local/bin /Library/Frameworks/Python.framework/Versions/3.12/bin \
-         /Library/Frameworks/Python.framework/Versions/3.13/bin /Library/Frameworks/Python.framework/Versions/3.11/bin \
+         /Library/Frameworks/Python.framework/Versions/3.13/bin \
          /Library/Frameworks/Python.framework/Versions/3.14/bin; do
-  for v in 3.12 3.13 3.11 3.14; do cands="$cands $d/python$v"; done
+  for v in 3.12 3.13 3.14; do cands="$cands $d/python$v"; done
 done
 cands="$cands python3"
 for cand in $cands; do
@@ -36,7 +36,7 @@ for cand in $cands; do
   fi
 done
 if [ -z "$PY" ]; then
-  fail "파이썬 3.11~3.14가 필요합니다(권장 3.12). https://www.python.org/downloads/ 에서 3.12를 설치하세요."
+  fail "파이썬 3.12~3.14가 필요합니다(권장 3.12). https://www.python.org/downloads/ 에서 3.12를 설치하세요."
 fi
 echo "사용할 파이썬: $PY ($("$PY" -V 2>&1))"
 if [ ! -f requirements.txt ] || [ ! -d mandoopapa ]; then

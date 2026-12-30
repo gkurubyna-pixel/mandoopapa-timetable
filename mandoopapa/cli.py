@@ -42,8 +42,8 @@ def cmd_doctor(args):
     print(f"파이썬 {platform.python_version()} ({sys.executable})")
     print(f"운영체제 {platform.system()} {platform.release()} · {platform.machine()} · 코어 {os.cpu_count()}")
     bad = 0
-    if not (3, 11) <= sys.version_info[:2] <= (3, 14):
-        print("  [문제] 파이썬 3.11~3.14가 필요합니다(권장 3.12). 계산 엔진(OR-Tools)이 다른 판을 지원하지 않습니다.")
+    if not (3, 12) <= sys.version_info[:2] <= (3, 14):
+        print("  [문제] 파이썬 3.12~3.14가 필요합니다(권장 3.12). 3.11 이하는 numpy, 3.15 이상은 계산 엔진(OR-Tools)이 지원하지 않습니다.")
         bad += 1
     for name in PACKAGES:
         optional = name == "PySide6"

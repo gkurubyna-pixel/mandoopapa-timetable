@@ -1,6 +1,6 @@
 """엔진 판을 올릴 때만 쓴다: python tools/build_manifest.py "판 이름"
 
-보호 파일의 해시를 ENGINE_MANIFEST.json에 다시 적는다. 공식 판은 저작권자만 올린다(CONTRIBUTING.md).
+보호 파일의 해시를 ENGINE_MANIFEST.json에 다시 적는다. 공식 판은 저작권자만 올린다(AGENTS.md).
 """
 import json
 import sys

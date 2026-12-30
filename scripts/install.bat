@@ -3,7 +3,7 @@ setlocal
 rem Windows 설치: 이 폴더 안에 .venv를 만들고 정해진 판의 라이브러리를 설치한다.
 chcp 65001 >nul
 cd /d "%~dp0.." || goto :cdfail
-rem 계산 엔진(OR-Tools)이 지원하는 파이썬은 3.11~3.14다. 3.12를 먼저 찾는다.
+rem 계산 엔진(OR-Tools)이 지원하는 파이썬은 3.12~3.14다(numpy는 3.12 이상). 3.12를 먼저 찾는다.
 rem 다른 파이썬을 쓰려면: set MANDOOPAPA_PYTHON=C:\경로\python.exe 뒤에 실행
 set "MP="
 if defined MANDOOPAPA_PYTHON set "MP=%MANDOOPAPA_PYTHON:"=%"
@@ -11,16 +11,16 @@ set "PY="
 if defined MP set "PY="%MP%""
 where py >nul 2>nul
 if not errorlevel 1 (
-  for %%V in (3.12 3.13 3.11 3.14) do (
+  for %%V in (3.12 3.13 3.14) do (
     if not defined PY (
       py -%%V -c "import sys" >nul 2>nul && set "PY=py -%%V"
     )
   )
 )
 if not defined PY set "PY=python"
-%PY% -c "import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)"
+%PY% -c "import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] <= (3, 14) else 1)"
 if errorlevel 1 (
-  echo 파이썬 3.11~3.14가 필요합니다^(권장 3.12^). https://www.python.org/downloads/ 에서 3.12를 설치하세요.
+  echo 파이썬 3.12~3.14가 필요합니다^(권장 3.12^). https://www.python.org/downloads/ 에서 3.12를 설치하세요.
   pause
   exit /b 1
 )
