@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+/작업/
+/.venv/
+/venv/
+.DS_Store
+*.manduy.bak

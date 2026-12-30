@@ -1,0 +1,8 @@
+# 계산 엔진. 판을 고정한다(같은 입력·씨앗이면 같은 결과가 나오도록).
+ortools==9.15.6755
+protobuf==6.33.6
+openpyxl==3.1.5
+pandas==3.1.2
+numpy==2.5.5
+msoffcrypto-tool==6.1.2
+cryptography==51.0.1
