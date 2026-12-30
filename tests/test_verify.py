@@ -566,14 +566,47 @@ class Regression2Test(unittest.TestCase):
         self.check('H6')
 
     def test_h6_moving_room_only_is_valid(self):
-        # 과목을 빼고 강의실만 적은 이동 칸은 옳은 형식이다.
+        # 분반과목표에 그 분반의 과목이 없을 때만, 과목을 빼고 강의실만
+        # 적은 이동 칸은 옳은 형식이다.
         data = load_sample()
+        swb = subjects_wb(data)
+        ws = swb['이동수업_분반과목']
+        for row in ws.iter_rows(min_row=2):
+            if row[0].value == 2 and row[1].value == 'AC' and row[2].value == 3:
+                row[3].value = None
+                break
+        else:
+            raise AssertionError('분반과목 AC-3 행을 못 찾음')
+        reencode_key(data, swb, 'subjects')
         wb = result_wb(data)
         set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-3')
         reencode(data, wb)
         out = verify_data(data)
         self.assertEqual(out['error'], '')
         self.assertTrue(out['ok'], out['terms']['1']['violations'])
+
+    # 셋째 바퀴: 2. 분반과목표에 과목이 정의된 분반의 칸에는 과목이 있어야 한다.
+    def test_h6_moving_room_only_missing_subject(self):
+        def m(data):
+            wb = result_wb(data)
+            self.assertEqual(cell_value(wb['교사시간표'], '물리1', slot_label('월', 3)),
+                             '2-3 물리학')
+            set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-3')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H6')
+
+    # 셋째 바퀴: 3. 이동 칸의 강의실은 waves에 있는 실제 강의실이어야 한다.
+    def test_h6_moving_room_not_real(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-99 물리학')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H6')
+        self.assertTrue(any(v['code'] == 'H6' and '2-99' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
 
     # C. 학년/반/학점/시수를 정수로 읽을 수 없는 교과표 행은 조용히 넘기지 않는다.
     def test_h0_unparseable_input_row(self):
@@ -648,6 +681,23 @@ class Regression2Test(unittest.TestCase):
                 data['terms']['1']['grade_periods'] = bad
             self.mutate = m
             self.check('H0')
+
+    # 셋째 바퀴: 1. 교과표 머리글에 같은 열 이름(교사N/시수N)이 A~N 안에
+    # 둘 이상 있으면 조용히 첫째 열만 쓰지 않고 H0로 올린다.
+    def test_h0_duplicate_subject_header(self):
+        def m(data):
+            swb = subjects_wb(data)
+            ws = swb['수학']
+            heads = [c.value for c in ws[1]]
+            self.assertEqual(heads[7], '시수1')
+            self.assertEqual(heads[9], '시수2')
+            ws.cell(row=1, column=10).value = '시수1'   # 시수1이 둘이 된다
+            reencode_key(data, swb, 'subjects')
+        self.mutate = m
+        out = self.check('H0')
+        self.assertTrue(any(v['code'] == 'H0' and '시수1' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
 
 
 if __name__ == '__main__':

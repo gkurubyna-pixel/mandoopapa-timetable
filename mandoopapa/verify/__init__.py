@@ -98,6 +98,13 @@ def _input_subjects(wb):
                 or head[5:6] != ('이동수업',):
             continue
         labels = list(head[:14]) + [None] * 14
+        label_count = Counter(x for x in labels if isinstance(x, str))
+        for n in range(1, 5):
+            for base in ('교사', '시수'):
+                name = f'{base}{n}'
+                if label_count.get(name, 0) > 1:
+                    bad.append(f'{ws.title} 시트: 머리글에 같은 열 이름이 '
+                               f'A~N 안에 둘 이상 있습니다 ({name}).')
         pairs = []
         for n in range(1, 5):
             t_name, h_name = f'교사{n}', f'시수{n}'
@@ -443,25 +450,40 @@ def _verify_term(t, term_id):
         for i, name in enumerate(info['teachers']):
             expected[(code, name)] = (info['grade'],
                                       section_sub.get((info['grade'], code, i + 1)))
+    # 학년별 실제 강의실 목록(waves의 분반 room). 그 학년 정보가 없으면
+    # 강의실 검사는 양의 정수 확인으로 물러난다.
+    valid_rooms = defaultdict(set)
+    for wave in (t.get('waves') or []):
+        if not isinstance(wave, dict):
+            continue
+        for sec in (wave.get('sections') or []):
+            if isinstance(sec, dict):
+                room = sec.get('room')
+                if isinstance(room, int) and not isinstance(room, bool):
+                    valid_rooms[wave.get('grade')].add(room)
 
     def moving_matches(key, grade, subj):
-        """교사시간표 이동 칸의 학년(·과목)이 코드 정의와 맞는지."""
+        """교사시간표 이동 칸의 학년·과목이 코드 정의와 맞는지. 분반과목표에
+        과목이 정의되어 있으면 칸에도 그 과목이 적혀 있어야 한다."""
         for code in moving_at.get(key, ()):
             want = expected.get((code, key[0]))
             if want is None or want[0] != grade:
                 continue
-            if subj is not None and want[1] is not None and subj != want[1]:
+            if want[1] is not None and subj != want[1]:
                 continue
             return True
         return False
 
     def check_moving_cell(key, day, per, name, grade, room, subj, text):
-        """이동 칸 내용 점검: 학년은 코드의 학년, 강의실은 양의 정수,
-        과목이 적혀 있으면 그 교사 분반의 과목이어야 한다(강의실 번호는
-        코드의 분반 번호와 달라도 된다)."""
+        """이동 칸 내용 점검: 학년은 코드의 학년, 강의실은 실제 강의실
+        (그 학년의 waves 정보가 없으면 양의 정수), 과목은 그 교사 분반의
+        과목(강의실 번호는 코드의 분반 번호와 달라도 된다)."""
         if grade is None or room is None or room < 1:
             add('H6', f'{day} {per}교시',
                 f'{name}: 이동수업 칸 형식이 올바르지 않습니다 ({text})')
+        elif grade in valid_rooms and room not in valid_rooms[grade]:
+            add('H6', f'{day} {per}교시',
+                f'{name}: 이동수업 칸의 강의실이 실제 강의실이 아닙니다 ({text})')
         elif moving_matches(key, grade, subj):
             actual.add(key)
         else:
