@@ -6,6 +6,8 @@
 HARD 위반(H*)은 검증 실패, 보고 항목(report)은 참고용이다.
 H0은 구조가 깨져 검증 자체를 할 수 없다는 뜻이다.
 E1은 엔진이 확정하지 않은 결과(미확정·부적합 판정·입력 변경 뒤 미재계산)다.
+엔진의 work_signature는 엔진 없이는 다시 계산할 수 없으므로, 검증기는
+result_signature 값 자체가 'stale' 표시인지만 본다(서명 재계산은 하지 않는다).
 """
 
 import base64
@@ -307,20 +309,80 @@ def _teacher_rows(ws):
 
 
 def _term_settings(t):
-    """.manduy 학기 항목에서 설정 관련 값을 모은다(없으면 빈 값)."""
-    settings = t.get('settings') if isinstance(t.get('settings'), dict) else {}
+    """.manduy 학기 항목에서 설정 관련 값을 모은다(없으면 빈 값).
+
+    형식이 깨진 항목(roster: 1 따위)은 예외를 일으키지 않고 오류 문구로
+    올린다(H0). 반환:
+    (settings, block_labels, meeting_names, roster_names, [형식 오류],
+     [(교사, 요일, 교시)] 회의 배정)"""
+    bad = []
+    settings = t.get('settings')
+    if settings is None:
+        settings = {}
+    elif not isinstance(settings, dict):
+        bad.append('settings 값이 올바르지 않습니다(딕셔너리여야 합니다).')
+        settings = {}
+    roster = t.get('roster')
+    if roster is None:
+        roster = []
+    elif not isinstance(roster, list):
+        bad.append('roster 값이 올바르지 않습니다(배열이어야 합니다).')
+        roster = []
+    waves = t.get('waves')
+    if waves is None:
+        waves = []
+    elif not isinstance(waves, list):
+        bad.append('waves 값이 올바르지 않습니다(배열이어야 합니다).')
+        waves = []
     block_labels = {str(x).strip() for x in (settings.get('block_labels') or [])
-                   if isinstance(x, str) and x.strip()}
+                    if isinstance(x, str) and x.strip()}
     block_labels |= {'수업없음'}
     meeting_names = {'육아', '회의'}
-    for m in settings.get('meetings') or []:
-        if isinstance(m, dict) and isinstance(m.get('name'), str) and m['name'].strip():
+    meetings = settings.get('meetings')
+    if meetings is None:
+        meetings = []
+    elif not isinstance(meetings, list):
+        bad.append('settings meetings 값이 올바르지 않습니다(배열이어야 합니다).')
+        meetings = []
+    meeting_slots = []
+    for m in meetings:
+        if not isinstance(m, dict):
+            bad.append('settings meetings 항목이 올바르지 않습니다'
+                       '(객체여야 합니다).')
+            continue
+        if isinstance(m.get('name'), str) and m['name'].strip():
             meeting_names.add(m['name'].strip())
+        slots = m.get('slots')
+        if slots is None:
+            slots = []
+        elif not isinstance(slots, list):
+            bad.append('회의 시간 목록이 올바르지 않습니다(배열이어야 합니다).')
+            slots = []
+        teachers = m.get('teachers')
+        if teachers is None:
+            teachers = []
+        elif not isinstance(teachers, list):
+            bad.append('회의 교사 목록이 올바르지 않습니다(배열이어야 합니다).')
+            teachers = []
+        for s in slots:
+            if not isinstance(s, (list, tuple)) or len(s) != 2:
+                bad.append(f'회의 시간 형식이 올바르지 않습니다 ({s!r}).')
+                continue
+            day, per = s
+            p = _int(per)
+            if not isinstance(day, str) or day.strip() not in DAYS \
+                    or p is None or p < 1:
+                bad.append(f'회의 시간이 올바르지 않습니다 ({s[0]!r}, {s[1]!r}).')
+                continue
+            for name in teachers:
+                if isinstance(name, str) and name.strip():
+                    meeting_slots.append((name.strip(), day.strip(), p))
     roster_names = set()
-    for r in t.get('roster') or []:
+    for r in roster:
         if isinstance(r, dict) and isinstance(r.get('name'), str):
             roster_names.add(r['name'].strip())
-    return settings, block_labels, meeting_names, roster_names
+    return (settings, block_labels, meeting_names, roster_names, bad,
+            meeting_slots)
 
 
 def _move_locks(fix_wb):
@@ -335,6 +397,98 @@ def _move_locks(fix_wb):
             continue
         locks.add((g, d.strip(), p))
     return locks
+
+
+def _json_sheet(wb, name):
+    """숨김 JSON 시트('만두 JSON' 형태)를 읽는다. 반환: (값, 오류 문구).
+
+    시트가 없으면 (None, None)이다. 값은 엔진의 read_json_sheet 과 같이
+    첫 행을 제외한 첫 열을 이어 붙여 json.loads 한다."""
+    if wb is None or name not in wb.sheetnames:
+        return None, None
+    rows = list(wb[name].iter_rows(values_only=True))
+    if not rows or not rows[0] \
+            or str(rows[0][0]).strip() != '만두 JSON':
+        return None, f'{name} 시트 형식이 올바르지 않습니다.'
+    try:
+        return json.loads(''.join(str(r[0] or '')
+                                  for r in rows[1:] if r)), None
+    except ValueError as exc:
+        return None, f'{name} 시트 JSON을 해독하지 못했습니다 ({exc}).'
+
+
+def _id_move_locks(fix_wb):
+    """'차수잠금ID' JSON 시트의 이동 잠금 -> [(학년, 코드, 요일, 교시, [반])].
+
+    차수 ID는 '연간이동구조' 시트의 occurrences 로 (학년, 코드)에 붙인다.
+    반환: (잠금 목록, [형식 오류])."""
+    locks, bad = [], []
+    if fix_wb is None or '차수잠금ID' not in fix_wb.sheetnames:
+        return locks, bad
+    saved, err = _json_sheet(fix_wb, '차수잠금ID')
+    if err:
+        bad.append(err)
+        return locks, bad
+    if not isinstance(saved, dict):
+        bad.append('차수잠금ID 값이 올바르지 않습니다(객체여야 합니다).')
+        return locks, bad
+    occ = {}
+    if '연간이동구조' in fix_wb.sheetnames:
+        meta, err = _json_sheet(fix_wb, '연간이동구조')
+        if err:
+            bad.append(err)
+            return locks, bad
+        if meta is None or not isinstance(meta, dict):
+            bad.append('연간이동구조 값이 올바르지 않습니다(객체여야 합니다).')
+            return locks, bad
+        for o in meta.get('occurrences') or []:
+            if isinstance(o, dict) and isinstance(o.get('id'), str):
+                occ[o['id']] = o
+    if saved and not occ:
+        bad.append('차수잠금ID에 잠금이 있는데 연간이동구조에 차수 정의가 '
+                   '없어 잠금을 대조할 수 없습니다.')
+        return locks, bad
+    for oid, v in saved.items():
+        o = occ.get(oid)
+        if o is None:
+            continue          # 없어진 차수의 오래된 잠금 — 잠글 대상이 없다
+        if not isinstance(v, dict):
+            bad.append(f'차수잠금ID {oid} 항목이 올바르지 않습니다'
+                       '(객체여야 합니다).')
+            continue
+        g, d, p = _int(v.get('grade')), v.get('day'), _int(v.get('period'))
+        if g is None or not isinstance(d, str) or d.strip() not in DAYS \
+                or p is None or p < 1:
+            bad.append(f'차수잠금ID {oid} 항목 형식이 올바르지 않습니다 '
+                       f'(grade={v.get("grade")!r}, day={v.get("day")!r}, '
+                       f'period={v.get("period")!r}).')
+            continue
+        grade = _int(o.get('grade'))
+        if grade is None:
+            grade = g
+        code = o.get('code')
+        if not isinstance(code, str) or not code.strip():
+            bad.append(f'차수잠금ID {oid} 항목에 붙은 차수 정의의 코드가 '
+                       '올바르지 않습니다.')
+            continue
+        raw = o.get('participants')
+        if not isinstance(raw, list):
+            bad.append(f'차수잠금ID {oid} 항목에 붙은 참여 반 목록이 '
+                       '올바르지 않습니다(배열이어야 합니다).')
+            continue
+        participants = []
+        for x in raw:
+            n = _int(x)
+            if n is None or n < 1:
+                bad.append(f'차수잠금ID {oid} 항목에 붙은 참여 반을 정수로 '
+                           f'읽을 수 없습니다 ({x!r}).')
+                participants = None
+                break
+            participants.append(n)
+        if participants is None:
+            continue
+        locks.append((grade, code.strip(), d.strip(), p, participants))
+    return locks, bad
 
 
 def _verify_term(t, term_id):
@@ -356,6 +510,9 @@ def _verify_term(t, term_id):
     if '최종검증' in res.sheetnames:
         v = res['최종검증'].cell(row=1, column=1).value
         out['engine_verdict'] = str(v) if v is not None else ''
+    else:
+        add('E1', '-', '결과에 최종검증 시트가 없어 엔진 확정 여부를 '
+                       '확인할 수 없습니다.')
     if t.get('result_unconfirmed'):
         add('E1', '-', '엔진이 확정하지 않은 결과 '
                        '(학생 개인 시간표 검증 실패: result_unconfirmed)')
@@ -369,13 +526,17 @@ def _verify_term(t, term_id):
         add('E1', '-', '입력이 바뀐 뒤 다시 계산하지 않은 결과 '
                        f'(result_signature: {sig})')
 
-    settings, block_labels, meeting_names, roster_names = _term_settings(t)
+    settings, block_labels, meeting_names, roster_names, meta_bad, \
+        meeting_slots = _term_settings(t)
 
     # --- 구조 점검: 없으면 검증 불가(H0) ---
     structural = []
 
     def h0(detail):
         structural.append(detail)
+
+    for detail in meta_bad:
+        h0(f'학기 항목 형식 오류: {detail}')
 
     if '반시간표' not in res.sheetnames:
         h0('결과에 반시간표 시트가 없습니다.')
@@ -385,8 +546,12 @@ def _verify_term(t, term_id):
         h0('입력 교과표(subjects)가 없습니다.')
     if fix_wb is None:
         h0('입력 고정배치(table)가 없습니다.')
-    elif 'Sheet1' not in fix_wb.sheetnames:
-        h0('입력 고정배치(table)에 Sheet1이 없습니다.')
+    else:
+        id_locks, bad_locks = _id_move_locks(fix_wb)
+        for detail in bad_locks:
+            h0(f'입력 고정배치 형식 오류: {detail}')
+        if 'Sheet1' not in fix_wb.sheetnames:
+            h0('입력 고정배치(table)에 Sheet1이 없습니다.')
 
     ct, dup_cls, dup_hdr_ct, bad_cls_ct, bad_hdr_ct = ({}, [], [], [], [])
     if '반시간표' in res.sheetnames:
@@ -526,6 +691,13 @@ def _verify_term(t, term_id):
     for (name, day, per), what in sorted(usage.items()):
         if len(what) > 1:
             add('H1', f'{day} {per}교시', f'{name} 교사 중복: ' + ', '.join(what))
+    # 회의에 배정된 교사는 그 교시에 수업이 없어야 한다.
+    for name, day, per in meeting_slots:
+        what = usage.get((name, day, per))
+        if what:
+            add('H1', f'{day} {per}교시',
+                f'{name} 교사 중복: 회의 시간에 수업 배치 ('
+                + ', '.join(sorted(what)) + ')')
 
     # H2 이동코드 무결성
     for (grade, code), info in codes.items():
@@ -605,6 +777,7 @@ def _verify_term(t, term_id):
                             f'(기대 {fixed}, 실제 {got_v or "없음"})')
                     continue
                 fixed_subject = None
+                fixed_teachers = []
                 if fixed in known_subjects:
                     fixed_subject = fixed
                 else:
@@ -612,18 +785,27 @@ def _verify_term(t, term_id):
                     if m and m.group(1).strip() in known_subjects \
                             and m.group(2).strip():
                         fixed_subject = m.group(1).strip()
+                        fixed_teachers = _teachers_in(m.group(2))
                 if fixed_subject is not None:
-                    # 과목 고정 칸: 결과에 그 과목이 그 칸에 있으면 된다.
+                    # 과목 고정 칸: 결과에 그 과목이 그 칸에 있어야 하고,
+                    # 고정 칸에 교사까지 적혀 있으면 그 교사도 맞아야 한다.
                     got_subject = None
+                    got_teachers = []
                     if got_v == fixed_subject:
                         got_subject = fixed_subject
                     else:
                         mg = _LESSON.match(got_v)
                         if mg and mg.group(1).strip() == fixed_subject:
                             got_subject = fixed_subject
+                            got_teachers = _teachers_in(mg.group(2))
                     if got_subject is None:
                         add('H4', f'{day} {per}교시',
                             f'{cls}: 고정 과목 불일치 '
+                            f'(기대 {fixed}, 실제 {got_v or "없음"})')
+                    elif fixed_teachers and \
+                            not set(fixed_teachers) <= set(got_teachers):
+                        add('H4', f'{day} {per}교시',
+                            f'{cls}: 고정 과목의 교사 불일치 '
                             f'(기대 {fixed}, 실제 {got_v or "없음"})')
                     continue
                 if all(name in roster_names
@@ -633,6 +815,17 @@ def _verify_term(t, term_id):
                     add('H4', f'{day} {per}교시',
                         f'{cls}: 고정 배치 불일치 '
                         f'(기대 {fixed}, 실제 {got_v or "없음"})')
+        # '차수잠금ID' 시트에 잠긴 이동 차수: 참여 반 전체가 잠긴 교시에
+        # 그 코드를 그대로 두어야 한다('이동잠금' 시트와 달리 고정배치
+        # Sheet1 칸이 아니라 차수 ID로 지정한다).
+        for g, code, day, per, participants in id_locks:
+            for c in participants:
+                cls = f'{g}-{c}'
+                got_v = ct.get(cls, {}).get((day, per), '')
+                if got_v != code:
+                    add('H4', f'{day} {per}교시',
+                        f'{cls}: 잠긴 이동 차수 배치 불일치 '
+                        f'(기대 {code}, 실제 {got_v or "없음"})')
 
     # H6 교사시간표 정합성 (일반수업은 학급·과목까지, 이동수업은 슬롯에 더해
     # 학년·강의실·과목 내용까지 대조한다)
@@ -678,9 +871,11 @@ def _verify_term(t, term_id):
                          str(sec.get('subject') or '')))
 
     def resolve_section(grade, name, subj, code):
-        """이동 칸의 (학년, 교사[, 과목])를 waves의 분반으로 좁힌다.
-        한 교사가 같은 과목의 여러 분반을 맡으면 좁히지 못한다(그때는
-        (코드, 과목)으로만 구분한다)."""
+        """이동 칸의 (학년, 교사[, 과목])를 분반 신분으로 좁힌다.
+
+        먼저 waves의 분반으로 좁히고, 좁히지 못하면 입력 이동수업표의
+        교사N 열(그 교사가 맡은 분반 번호)로 좁힌다. 어느 쪽으로도 분반을
+        가리지 못할 때만 같은 코드끼리 합친다(공동수업은 구분할 수 없다)."""
         cands = sec_by_teacher.get((grade, name), [])
         if subj:
             filtered = [c for c in cands if c[2] == subj]
@@ -688,6 +883,11 @@ def _verify_term(t, term_id):
                 cands = filtered
         if len(cands) == 1:
             return ('분반', cands[0][0], cands[0][1])
+        secs = [s for s, names in
+                (codes.get((grade, code)) or {}).get('teachers', {}).items()
+                if name in names]
+        if len(secs) == 1:
+            return ('입력분반', code, secs[0])
         return ('미특정', code, subj)
 
     def moving_matches(key, grade, subj):

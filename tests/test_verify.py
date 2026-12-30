@@ -90,6 +90,21 @@ def reencode_key(data, wb, key):
     data['terms']['1'][key] = base64.b85encode(buf.getvalue()).decode('ascii')
 
 
+def read_json_sheet(wb, name):
+    rows = list(wb[name].iter_rows(values_only=True))
+    return json.loads(''.join(str(r[0] or '') for r in rows[1:] if r))
+
+
+def write_json_sheet(wb, name, data):
+    if name in wb.sheetnames:
+        del wb[name]
+    ws = wb.create_sheet(name)
+    text = json.dumps(data, ensure_ascii=False)
+    ws.append(['만두 JSON', 1])
+    for i in range(0, len(text), 24000):
+        ws.append([text[i:i + 24000]])
+
+
 class SamplePassTest(unittest.TestCase):
     def test_untouched_sample(self):
         result = verify_file(SAMPLE)
@@ -1111,6 +1126,220 @@ class Regression3Test(unittest.TestCase):
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed['ok'])
         self.assertTrue(parsed['terms']['1']['checked'])
+
+
+class Regression4Test(unittest.TestCase):
+    """넷째 바퀴 독립 재검토(sol_review4)가 찬 결함에 대한 회귀 시험."""
+
+    def check(self, expected):
+        data = load_sample()
+        self.mutate(data)
+        out, got = codes_of(data)
+        self.assertIn(expected, got,
+                      f'{expected} 예상했으나 {got} / {out["terms"]["1"]["violations"]}')
+        self.assertFalse(out['ok'])
+        return out
+
+    def pass_check(self):
+        """변형 뒤에도 깨끗하게 통과해야 하는 경우."""
+        data = load_sample()
+        self.mutate(data)
+        out = verify_data(data)
+        self.assertEqual(out['error'], '')
+        self.assertTrue(out['ok'], out['terms']['1']['violations'])
+        return out
+
+    def mutate(self, data):  # 각 시험에서 덮어쓴다
+        raise AssertionError('mutate 정의 필요')
+
+    # 1. '차수잠금ID'에 저장된 이동 잠금도 '이동잠금' 시트와 같이 지킨다.
+    # 월 2교시에 잠근 AA를 결과가 BB로 두면 잡아야 한다.
+    def test_h4_id_locked_moving_moved(self):
+        def m(data):
+            twb = table_wb(data)
+            meta = read_json_sheet(twb, '연간이동구조')
+            aa = next(o for o in meta['occurrences']
+                      if o['grade'] == 2 and o['code'] == 'AA')
+            write_json_sheet(twb, '차수잠금ID',
+                             {aa['id']: dict(grade=2, day='월', period=2)})
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        out = self.check('H4')
+        self.assertTrue(any('잠긴 이동 차수' in v['detail'] and 'AA' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    def test_h4_id_locked_moving_stays_ok(self):
+        # AA가 실제 있는 교시에 잠그면 통과해야 한다.
+        wb = result_wb(load_sample())
+        label = next(l for l, v in class_slots(wb['반시간표'], '2-1').items()
+                     if v == 'AA')
+        day = label.split()[0]
+        per = int(label.split()[1].rstrip('교시'))
+
+        def m(data):
+            twb = table_wb(data)
+            meta = read_json_sheet(twb, '연간이동구조')
+            aa = next(o for o in meta['occurrences']
+                      if o['grade'] == 2 and o['code'] == 'AA')
+            write_json_sheet(twb, '차수잠금ID',
+                             {aa['id']: dict(grade=2, day=day, period=per)})
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        self.pass_check()
+
+    def test_h0_malformed_id_locks(self):
+        def m(data):
+            twb = table_wb(data)
+            write_json_sheet(twb, '차수잠금ID', '잘못된 값')
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        self.check('H0')
+
+    def test_stale_id_lock_ignored(self):
+        # 없어진 차수를 가리키는 오래된 잠금은 엔진처럼 건너뛴다.
+        def m(data):
+            twb = table_wb(data)
+            write_json_sheet(twb, '차수잠금ID',
+                             {'없는차수': dict(grade=2, day='월', period=2)})
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        self.pass_check()
+
+    def test_h0_bad_id_lock_entry(self):
+        def m(data):
+            twb = table_wb(data)
+            meta = read_json_sheet(twb, '연간이동구조')
+            aa = next(o for o in meta['occurrences']
+                      if o['grade'] == 2 and o['code'] == 'AA')
+            write_json_sheet(twb, '차수잠금ID',
+                             {aa['id']: dict(grade=2, day='월', period='2교시')})
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        out = self.check('H0')
+        self.assertTrue(any('차수잠금ID' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    # 2. 과목(교사) 고정 칸은 과목만이 아니라 교사까지 맞아야 한다.
+    def test_h4_fixed_subject_teacher_mismatch(self):
+        def m(data):
+            twb = table_wb(data)
+            s1 = twb['Sheet1']
+            self.assertEqual(cell_value(s1, '1-1', slot_label('월', 2)), None)
+            set_cell(s1, '1-1', slot_label('월', 2), '공통수학1(수학2)')
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        out = self.check('H4')
+        self.assertTrue(any(v['code'] == 'H4' and '교사 불일치' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    def test_h4_fixed_subject_matching_teacher_ok(self):
+        def m(data):
+            twb = table_wb(data)
+            s1 = twb['Sheet1']
+            set_cell(s1, '1-1', slot_label('월', 2), '공통수학1(수학3)')
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        self.pass_check()
+
+    # 3. H7은 같은 코드의 서로 다른 분반도 구별한다 — waves와 분반과목표가
+    # 없으면 입력 이동수업표의 교사N 열로 분반을 가린다.
+    def _strip_waves_and_section_subjects(self, data):
+        data['terms']['1']['waves'] = []
+        swb = subjects_wb(data)
+        del swb['이동수업_분반과목']
+        reencode_key(data, swb, 'subjects')
+
+    def test_h7_same_code_sections_by_input_teachers(self):
+        def m(data):
+            self._strip_waves_and_section_subjects(data)
+            wb = result_wb(data)
+            ts = wb['교사시간표']
+            self.assertEqual(cell_value(ts, '생명과학1', slot_label('월', 3)),
+                             '2-4 생명과학')
+            set_cell(ts, '생명과학1', slot_label('월', 3), '2-1 생명과학')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H7')
+        self.assertTrue(any('강의실' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    def test_h7_input_sections_distinct_rooms_ok(self):
+        # waves·분반과목표가 없어도 강의실이 서로 다르면 통과해야 한다.
+        def m(data):
+            self._strip_waves_and_section_subjects(data)
+        self.mutate = m
+        self.pass_check()
+
+    # 4. 회의에 배정된 교사는 그 교시에 수업이 없어야 한다.
+    def test_h1_meeting_teacher_conflict(self):
+        def m(data):
+            data['terms']['1']['settings']['meetings'].append(
+                dict(code='Z', name='교과협의', slots=[('월', 3)],
+                     teachers=['물리1']))
+        self.mutate = m
+        out = self.check('H1')
+        self.assertTrue(any(v['code'] == 'H1' and '회의' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    def test_h1_meeting_free_slot_ok(self):
+        # 비어 있는 교시의 회의 배정은 위반이 아니다.
+        def m(data):
+            data['terms']['1']['settings']['meetings'].append(
+                dict(code='Z', name='교과협의', slots=[('월', 1)],
+                     teachers=['국어1']))
+        self.mutate = m
+        self.pass_check()
+
+    # 5. 결과에 '최종검증' 시트가 없으면 엔진 확정을 못 본 것이므로 E1.
+    def test_e1_missing_final_check_sheet(self):
+        def m(data):
+            wb = result_wb(data)
+            del wb['최종검증']
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('E1')
+        self.assertTrue(any('최종검증' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    # 6. 형식이 깨진 학기 메타데이터는 TypeError 대신 H0.
+    def test_h0_malformed_term_metadata(self):
+        cases = [('roster', 1), ('settings', 1), ('waves', 1)]
+        for key, val in cases:
+            def m(data, key=key, val=val):
+                data['terms']['1'][key] = val
+            self.mutate = m
+            self.check('H0')
+
+    def test_h0_malformed_meetings_metadata(self):
+        cases = [1, [{'name': '협의', 'slots': [('월', 0)], 'teachers': ['국어1']}],
+                 [{'name': '협의', 'slots': [('월', 2)], 'teachers': '국어1'}]]
+        for val in cases:
+            def m(data, val=val):
+                data['terms']['1']['settings']['meetings'] = val
+            self.mutate = m
+            self.check('H0')
+
+    def test_cli_json_malformed_roster(self):
+        # roster: 1 이면 --json 도 오류 없이 JSON을 출력해야 한다.
+        data = load_sample()
+        data['terms']['1']['roster'] = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'badroster.manduy')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = verify_main([path, '--json'])
+        self.assertEqual(code, 1)
+        parsed = json.loads(buf.getvalue())
+        self.assertFalse(parsed['ok'])
+        self.assertEqual(parsed['error'], '')
+        self.assertEqual(parsed['terms']['1']['violations'][0]['code'], 'H0')
 
 
 if __name__ == '__main__':

@@ -39,8 +39,10 @@ def default_cores():
 
 def plan(m, table, argv):
     """판만두 timetable.solve와 같은 규칙으로 (인자, focus, quick, 후보 수)를 정한다."""
-    from mandu.grapes.timetable import timetable_repair
+    from mandu.grapes.timetable import timetable_repair, timetable_runs
     config = m.policy_config(table)
+    if _arg(argv, "--budget-seconds"):        # 명령에 시간을 주면 그것이 기준(판만두도 작업의 시간을 쓴다)
+        config = dict(config, total_seconds=int(_arg(argv, "--budget-seconds")))
     resume = bool(_arg(argv, "--start-from"))
     given = _arg(argv, "--candidate-count")
     partial = bool(m.read_json_sheet(table, m.PARTIAL_EDIT_SHEET, {}) or {})
@@ -51,11 +53,11 @@ def plan(m, table, argv):
     args = list(argv)
     if "--budget-seconds" not in args:
         args += ["--budget-seconds", str(int(config["total_seconds"]))]
-    if quick:
-        args += ["--candidate-count", "1"]
+    candidates = 1 if quick else timetable_runs.search_count(config, int(given) if given else None, resume)
+    if candidates and given is None:
+        args += ["--candidate-count", str(int(candidates))]
     if focus or quick:
         args += ["--search-strategy", "staged"]
-    candidates = 1 if quick else (int(given) if given else None)
     return config, args, focus, quick, candidates
 
 
@@ -77,6 +79,7 @@ def main(argv):
     output = Path(_arg(argv, "--output"))
     stop_file = _arg(argv, "--stop-file")
     print(f"[정보] 계산 방식: 판만두 알고리즘(벌점 D_clean-1){' · 빠른 시작' if quick else ' · 집중 개선' if focus else ''}", flush=True)
+    before = {p.name for p in output.glob("비교_*")}      # 이번 실행 전부터 있던 후보 폴더는 건드리지 않는다
     begun = time.monotonic()
     sys.argv = ["engine"] + args
     code = timetable_runs.run_search(m, output, config, workers, candidates, focus=focus or quick, quick=quick)
@@ -85,7 +88,8 @@ def main(argv):
     if quick and code == 3 and left > 0 and not stopped:
         # 빠른 시작이 첫 시간표를 못 찾으면 판만두처럼 남은 시간으로 원래 방식(후보 비교)을 다시 돈다
         for failed in output.glob("비교_*"):
-            failed.rename(failed.with_name("처음_" + failed.name))
+            if failed.name not in before:
+                failed.rename(failed.with_name("처음_" + failed.name))
         base = _drop(_drop(_drop(args, "--candidate-count"), "--budget-seconds"), "--search-strategy")
         sys.argv = ["engine"] + base + ["--budget-seconds", str(left)]
         code = timetable_runs.run_search(m, output, dict(config, total_seconds=left), workers, None)
