@@ -49,12 +49,25 @@ class MalformedManifestTest(unittest.TestCase):
             self.assertTrue(got["error"], bad)
 
 
+class InterruptableStdout(io.BytesIO):
+    """readline이 정해 둔 예외를 차례로 던지는 가짝 프로세스 출력."""
+
+    def __init__(self, data=b"hello\n", readline_exc=None):
+        super().__init__(data)
+        self._exc = list(readline_exc or [])
+
+    def readline(self, *args):
+        if self._exc:
+            raise self._exc.pop(0)
+        return super().readline(*args)
+
+
 class RunnerTest(unittest.TestCase):
-    """runner: 상대 workdir 절대화, proc.wait() 중 Ctrl+C 처리."""
+    """runner: 상대 workdir 절대화, Ctrl+C는 읽기·proc.wait() 양쪽을 합쳐 센다."""
 
     class FakeProc:
-        def __init__(self, wait_exc=None):
-            self.stdout = io.BytesIO(b"hello\n")
+        def __init__(self, wait_exc=None, readline_exc=None):
+            self.stdout = InterruptableStdout(readline_exc=readline_exc)
             self.stdin = io.BytesIO()
             self.returncode = 0
             self.wait_exc = wait_exc
@@ -80,9 +93,9 @@ class RunnerTest(unittest.TestCase):
         os.chdir(self._cwd)
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def run_fake(self, wait_exc=None, workdir="relwork"):
+    def run_fake(self, wait_exc=None, workdir="relwork", readline_exc=None):
         import mandoopapa.runner as runner
-        proc = self.FakeProc(wait_exc)
+        proc = self.FakeProc(wait_exc, readline_exc)
         with mock.patch.object(runner.subprocess, "Popen", return_value=proc) as popen:
             with contextlib.redirect_stdout(io.StringIO()) as buf:
                 answer = runner.run_task("demo_task", {}, workdir=workdir, echo=True)
@@ -110,6 +123,27 @@ class RunnerTest(unittest.TestCase):
 
     def test_keyboard_interrupt_during_wait_second_kills(self):
         answer, proc, _, _ = self.run_fake(wait_exc=[KeyboardInterrupt, KeyboardInterrupt])
+        self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
+        self.assertTrue(proc.killed)
+        self.assertEqual(answer["returncode"], -9)
+
+    def test_keyboard_interrupt_during_read_first_touches_stop_flag(self):
+        answer, proc, _, buf = self.run_fake(readline_exc=[KeyboardInterrupt])
+        self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
+        self.assertFalse(proc.killed)
+        self.assertEqual(answer["returncode"], 0)
+        self.assertIn("[중지]", buf.getvalue())
+
+    def test_keyboard_interrupt_during_read_second_kills(self):
+        answer, proc, _, _ = self.run_fake(readline_exc=[KeyboardInterrupt, KeyboardInterrupt])
+        self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
+        self.assertTrue(proc.killed)
+        self.assertEqual(answer["returncode"], -9)
+
+    def test_keyboard_interrupt_counted_across_read_and_wait(self):
+        # 읽는 동안 첫 Ctrl+C(중지 요청) + proc.wait() 중 둘째 Ctrl+C(강제 종료).
+        answer, proc, _, _ = self.run_fake(readline_exc=[KeyboardInterrupt],
+                                           wait_exc=[KeyboardInterrupt])
         self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
         self.assertTrue(proc.killed)
         self.assertEqual(answer["returncode"], -9)

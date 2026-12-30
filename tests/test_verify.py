@@ -79,6 +79,11 @@ def subjects_wb(data):
         base64.b85decode(data['terms']['1']['subjects'])))
 
 
+def table_wb(data):
+    return load_workbook(io.BytesIO(
+        base64.b85decode(data['terms']['1']['table'])))
+
+
 def reencode_key(data, wb, key):
     buf = io.BytesIO()
     wb.save(buf)
@@ -480,6 +485,169 @@ class RegressionTest(unittest.TestCase):
                 json.dump(data, f)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(verify_main([path]), 2)
+
+
+class Regression2Test(unittest.TestCase):
+    """둘째 바퀴 독립 재검토(A~G)가 찾은 결함에 대한 회귀 시험."""
+
+    def check(self, expected):
+        data = load_sample()
+        self.mutate(data)
+        out, got = codes_of(data)
+        self.assertIn(expected, got,
+                      f'{expected} 예상했으나 {got} / {out["terms"]["1"]["violations"]}')
+        self.assertFalse(out['ok'])
+        return out
+
+    def mutate(self, data):  # 각 시험에서 덮어쓴다
+        raise AssertionError('mutate 정의 필요')
+
+    # A. 여러 교사를 적은 한 칸은 학급에게는 수업 1시간이다.
+    # 입력을 수학3 3시간 + 가상수학 1시간으로 바꾸고, 한 칸을 합쳐 쓴 뒤
+    # 다른 수학 칸을 반시간표·교사시간표에서 함께 지우면 학급 합계가 모자라야 한다.
+    def test_h3_combined_cell_counts_once_for_class(self):
+        def m(data):
+            swb = subjects_wb(data)
+            ws = swb['수학']
+            for row in ws.iter_rows(min_row=2):
+                if row[0].value == 1 and row[2].value == '공통수학1' and row[4].value == 1:
+                    row[7].value = 3            # 시수1
+                    row[8].value = '가상수학'    # 교사2
+                    row[9].value = 1            # 시수2
+                    break
+            else:
+                raise AssertionError('수학 시트 1-1 행을 못 찾음')
+            reencode_key(data, swb, 'subjects')
+            wb = result_wb(data)
+            ct = wb['반시간표']
+            slots = [label for label, v in class_slots(ct, '1-1').items()
+                     if v == '공통수학1(수학3)']
+            self.assertEqual(len(slots), 4, slots)
+            combine, drop = slots[0], slots[1]
+            set_cell(ct, '1-1', combine, '공통수학1(수학3,가상수학)')
+            set_cell(ct, '1-1', drop, None)
+            ts = wb['교사시간표']
+            self.assertEqual(cell_value(ts, '수학3', drop), '1-1 공통수학1')
+            set_cell(ts, '수학3', drop, None)
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H3')
+        self.assertTrue(any(v['code'] == 'H3' and '칸 수' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    # B. 교사시간표 이동 칸은 슬롯만이 아니라 내용(학년·강의실·과목)까지 본다.
+    def test_h6_moving_wrong_subject(self):
+        def m(data):
+            wb = result_wb(data)
+            self.assertEqual(cell_value(wb['교사시간표'], '물리1', slot_label('월', 3)), '2-3 물리학')
+            set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-3 엉뚱한과목')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H6')
+
+    def test_h6_moving_wrong_grade(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '9-99 엉뚱한과목')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H6')
+        self.assertTrue(any(v['code'] == 'H6' and '9-99' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    def test_h6_moving_room_not_positive(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-0 물리학')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H6')
+
+    def test_h6_moving_room_only_is_valid(self):
+        # 과목을 빼고 강의실만 적은 이동 칸은 옳은 형식이다.
+        data = load_sample()
+        wb = result_wb(data)
+        set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-3')
+        reencode(data, wb)
+        out = verify_data(data)
+        self.assertEqual(out['error'], '')
+        self.assertTrue(out['ok'], out['terms']['1']['violations'])
+
+    # C. 학년/반/학점/시수를 정수로 읽을 수 없는 교과표 행은 조용히 넘기지 않는다.
+    def test_h0_unparseable_input_row(self):
+        def m(data):
+            swb = subjects_wb(data)
+            ws = swb['국어']
+            for row in ws.iter_rows(min_row=2):
+                if row[0].value == 1 and row[2].value == '공통국어1' and row[4].value == 1:
+                    row[0].value = '1학년'
+                    break
+            else:
+                raise AssertionError('국어 시트 1-1 행을 못 찾음')
+            reencode_key(data, swb, 'subjects')
+            wb = result_wb(data)
+            ct = wb['반시간표']
+            for label, v in class_slots(ct, '1-1').items():
+                if v.startswith('공통국어1('):
+                    set_cell(ct, '1-1', label, None)
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H0')
+        self.assertEqual({v['code'] for v in out['terms']['1']['violations']}, {'H0'})
+
+    def test_h0_unparseable_hours_in_input(self):
+        def m(data):
+            swb = subjects_wb(data)
+            ws = swb['영어']
+            for row in ws.iter_rows(min_row=2):
+                if row[0].value == 1 and row[2].value == '공통영어1' and row[4].value == 1:
+                    row[7].value = '4시간'
+                    break
+            else:
+                raise AssertionError('영어 시트 1-1 행을 못 찾음')
+            reencode_key(data, swb, 'subjects')
+        self.mutate = m
+        self.check('H0')
+
+    # D. 고정배치 Sheet1에 같은 학급 행이 둘 이상 있으면 검증 불가.
+    def test_h0_duplicate_fixed_class_row(self):
+        def m(data):
+            twb = table_wb(data)
+            s1 = twb['Sheet1']
+            r = row_of(s1, '1-1')
+            s1.append([c.value for c in s1[r]])
+            reencode_key(data, twb, 'table')
+        self.mutate = m
+        self.check('H0')
+
+    # E. 교과표는 엔진이 쓰는 A..N 열만 읽는다. 오른쪽의 비고 같은 열은 무시.
+    def test_subject_sheet_extra_column_ignored(self):
+        data = load_sample()
+        swb = subjects_wb(data)
+        ws = swb['국어']
+        ws.cell(row=1, column=15).value = '비고'
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+            if row[1].value:
+                ws.cell(row=row[0].row, column=15).value = '국어2,4 확정'
+        reencode_key(data, swb, 'subjects')
+        out = verify_data(data)
+        self.assertEqual(out['error'], '')
+        self.assertTrue(out['ok'], out['terms']['1']['violations'])
+
+    # F. grade_periods에 잘못된 타입이 들어 있으면 TypeError 대신 H0.
+    def test_h0_bad_grade_periods_types(self):
+        cases = [None, [1, 2], 'x',
+                 {'1': None}, {'1': [7]}, {'1': '많음'},
+                 {'1': {'월': '7', '화': 6}},
+                 {'1': {'월': None, '화': 6}},
+                 {'1': {'월': True, '화': 6}}]
+        for bad in cases:
+            def m(data, bad=bad):
+                data['terms']['1']['grade_periods'] = bad
+            self.mutate = m
+            self.check('H0')
 
 
 if __name__ == '__main__':

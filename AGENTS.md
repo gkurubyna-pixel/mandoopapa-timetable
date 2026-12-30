@@ -21,7 +21,7 @@
 - `mandoopapa/cli.py`, `mandoopapa/examples.py`: 명령, 안내 문구, 가상 학교
 - `scripts/`: 설치·실행 스크립트
 - 문서(`README.md`, `TROUBLESHOOTING.md` 등)
-- `tests/` 가운데 `test_app_*.py` (엔진 회귀 시험인 나머지는 고치지 않는다)
+- `tests/test_app_*.py` (엔진 회귀 시험 `tests/engine/`과 검증기 시험 `tests/test_verify.py`는 고치지 않는다. 새 경우를 더하는 것은 된다)
 
 ## 3. 사용자의 문제를 고치는 순서
 
@@ -31,7 +31,7 @@
 4. 프로그램 문제라면 2장 범위 안에서만 고친다. 엔진 문제로 보이면 고치지 말고 `report` 결과를 붙여 저장소의 이슈로 올리라고 안내한다.
 5. 고친 뒤 반드시 다시 확인한다.
    - `python -m mandoopapa check-engine` → "공식 배포판과 같습니다"
-   - `python -m unittest discover -s tests`
+   - `python -m unittest tests.test_verify tests.test_app_integrity` (엔진 쪽을 건드렸다면 `tests/engine`도)
    - 시간표를 다시 만들었다면 `python -m mandoopapa verify 결과.manduy` → 종료 코드 0
 
 ## 4. 개인정보
@@ -48,7 +48,8 @@
 ## 6. 시험 실행
 
 ```
-python -m unittest discover -s tests          # 전체
+python -m unittest tests.test_verify tests.test_app_integrity   # 앱·검증기 시험(몇 초)
+python -m unittest discover -s tests/engine -t .   # 엔진 회귀 시험(20분 남짓)
 python -m unittest tests.test_verify          # 검증기만
 ```
 

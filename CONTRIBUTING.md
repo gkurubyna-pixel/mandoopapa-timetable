@@ -11,7 +11,8 @@
 
 ```
 python -m mandoopapa check-engine        # "공식 배포판과 같습니다"
-python -m unittest discover -s tests     # 모두 통과
+python -m unittest tests.test_verify tests.test_app_integrity   # 모두 통과
+python -m unittest discover -s tests/engine -t .                # 엔진 회귀(20분 남짓, 엔진 근처를 고쳤을 때)
 ```
 
 - 실제 학교 자료(학생·교사 이름, 학교 엑셀)를 커밋, 이슈, 스크린숏에 넣지 마세요. 재현은 `python -m mandoopapa demo`의 가상 학교로 해 주세요.

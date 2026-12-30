@@ -48,6 +48,20 @@ def run_task(task, args, cores=1, workdir=None, echo=True):
     proc = subprocess.Popen([sys.executable, "-B", "-m", "mandu.stem.worker", str(folder)], cwd=str(ROOT), env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **extra)
     stops = 0
+
+    def _ctrl_c():
+        """Ctrl+C 처리 — 읽기 대기와 proc.wait() 양쪽에서 누른 횟수를 함께 센다.
+        첫째 누름은 중지 요청, 둘째 누름은 강제 종료. True를 돌려주면 작업을 끝낸다."""
+        nonlocal stops
+        stops += 1
+        if stops == 1:
+            (folder / "중지요청").touch()
+            print("\n[중지] 중지 요청을 보냈습니다. 찾아 둔 결과를 저장하고 끝납니다. 바로 끝내려면 Ctrl+C를 한 번 더 누르세요.", flush=True)
+            return False
+        proc.kill()
+        print("\n[중지] 강제로 끝냈습니다. 이번 작업의 결과는 없을 수 있습니다.", flush=True)
+        return True
+
     with open(folder / "실행기록.txt", "w", encoding="utf-8") as log:
         log.write(f"# 작업 {task} · 코어 {cores} · 시작 {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
         while True:
@@ -61,27 +75,14 @@ def run_task(task, args, cores=1, workdir=None, echo=True):
                 if echo:
                     print(line, flush=True)
             except KeyboardInterrupt:
-                stops += 1
-                if stops == 1:
-                    (folder / "중지요청").touch()
-                    print("\n[중지] 중지 요청을 보냈습니다. 찾아 둔 결과를 저장하고 끝납니다. 바로 끝내려면 Ctrl+C를 한 번 더 누르세요.", flush=True)
-                else:
-                    proc.kill()
-                    print("\n[중지] 강제로 끝냈습니다. 이번 작업의 결과는 없을 수 있습니다.", flush=True)
+                if _ctrl_c():
                     break
-        stops_wait = 0
         while True:
             try:
                 code = proc.wait()
                 break
             except KeyboardInterrupt:
-                stops_wait += 1
-                if stops_wait == 1:
-                    (folder / "중지요청").touch()
-                    print("\n[중지] 중지 요청을 보냈습니다. 찾아 둔 결과를 저장하고 끝납니다. 바로 끝내려면 Ctrl+C를 한 번 더 누르세요.", flush=True)
-                else:
-                    proc.kill()
-                    print("\n[중지] 강제로 끝냈습니다. 이번 작업의 결과는 없을 수 있습니다.", flush=True)
+                if _ctrl_c():
                     try:
                         code = proc.wait()
                     except KeyboardInterrupt:
