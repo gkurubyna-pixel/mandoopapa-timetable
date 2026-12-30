@@ -42,7 +42,7 @@ def main(argv=None):
         return 2
     result = verify_file(argv[0])
     if result['error']:
-        print(f'파일을 읽을 수 없습니다: {result["error"]}')
+        print(result['error'])
         return 2
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

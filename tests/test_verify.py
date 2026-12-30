@@ -1,13 +1,16 @@
 """검증기 회귀 시험 — tests/fixtures/sample.manduy 를 변형해 H* 위반을 잡는다."""
 
 import base64
+import contextlib
 import io
 import json
 import os
+import tempfile
 import unittest
 from openpyxl import load_workbook
 
 from mandoopapa.verify import verify_data, verify_file
+from mandoopapa.verify.__main__ import main as verify_main
 
 SAMPLE = os.path.join(os.path.dirname(__file__), 'fixtures', 'sample.manduy')
 
@@ -69,6 +72,17 @@ def class_slots(ws, cls):
 
 def slot_label(day, per):
     return f'{day} {per}교시'
+
+
+def subjects_wb(data):
+    return load_workbook(io.BytesIO(
+        base64.b85decode(data['terms']['1']['subjects'])))
+
+
+def reencode_key(data, wb, key):
+    buf = io.BytesIO()
+    wb.save(buf)
+    data['terms']['1'][key] = base64.b85encode(buf.getvalue()).decode('ascii')
 
 
 class SamplePassTest(unittest.TestCase):
@@ -213,6 +227,259 @@ class CorruptionTest(unittest.TestCase):
             raise AssertionError('교사시간표 일반수업 칸을 못 찾음')
         out = self.check(edit, 'H6')
         self.assertEqual({v['code'] for v in out['terms']['1']['violations']}, {'H6'})
+
+
+class RegressionTest(unittest.TestCase):
+    """독립 리뷰가 찾은 검증기 결함(1~11번)에 대한 회귀 시험."""
+
+    def check(self, expected):
+        data = load_sample()
+        self.mutate(data)
+        out, got = codes_of(data)
+        self.assertIn(expected, got,
+                      f'{expected} 예상했으나 {got} / {out["terms"]["1"]["violations"]}')
+        self.assertFalse(out['ok'])
+        return out
+
+    def mutate(self, data):  # 각 시험에서 덮어쓴다
+        raise AssertionError('mutate 정의 필요')
+
+    # 1. 검사한 학기가 하나도 없으면 실패(종료 코드 2)
+    def test_no_checked_terms(self):
+        out = verify_data({'terms': {}})
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['error'], '검증할 시간표 결과가 없습니다')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'empty.manduy')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump({'terms': {}}, f)
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = verify_main([path])
+        self.assertEqual(code, 2)
+        self.assertIn('검증할 시간표 결과가 없습니다', buf.getvalue())
+
+    # 2. 필수 구조가 없으면 H0(검증 불가), 생략이 아님
+    def test_h0_missing_class_sheet(self):
+        def m(data):
+            wb = result_wb(data)
+            del wb['반시간표']
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H0')
+        self.assertTrue(out['terms']['1']['checked'])
+
+    def test_h0_missing_teacher_sheet(self):
+        def m(data):
+            wb = result_wb(data)
+            del wb['교사시간표']
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_missing_table(self):
+        def m(data):
+            del data['terms']['1']['table']
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_missing_subjects(self):
+        def m(data):
+            del data['terms']['1']['subjects']
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_missing_grade_periods(self):
+        def m(data):
+            del data['terms']['1']['grade_periods']['1']
+        self.mutate = m
+        self.check('H0')
+
+    # 3. 교사 없는 일반 칸
+    def test_h3_empty_teacher(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['반시간표'], '1-1', slot_label('월', 2), '공통수학1()')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H3')
+
+    def test_h3_no_teacher_annotation(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['반시간표'], '1-1', slot_label('월', 2), '공통수학1')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H3')
+
+    # 4 + 10. 교사별 시수 대조(합계는 같아도 교사별로 다르면 잡음, 메시지에 실제 시수)
+    def test_h3_per_teacher_hours(self):
+        def m(data):
+            wb = result_wb(data)
+            ct = wb['반시간표']
+            col = col_of(ct, slot_label('월', 2))
+            values = {str(r[col - 1] or '') for r in ct.iter_rows(min_row=2, values_only=True)}
+            self.assertFalse(any('수학2' in v for v in values))  # H1 없게
+            set_cell(ct, '1-1', slot_label('월', 2), '공통수학1(수학2)')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H3')
+        self.assertTrue(any(v['code'] == 'H3' and '수학3' in v['detail'] and '3시간' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    # 5. 중복 행/머리글/정의
+    def test_h0_duplicate_class_row(self):
+        def m(data):
+            wb = result_wb(data)
+            ct = wb['반시간표']
+            r = row_of(ct, '1-1')
+            ct.append([c.value for c in ct[r]])
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_duplicate_teacher_row(self):
+        def m(data):
+            wb = result_wb(data)
+            ts = wb['교사시간표']
+            r = row_of(ts, '국어1')
+            ts.append([c.value for c in ts[r]])
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_duplicate_period_header(self):
+        def m(data):
+            wb = result_wb(data)
+            wb['반시간표'].cell(row=1, column=40).value = '월 3교시'
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_duplicate_moving_code(self):
+        def m(data):
+            wb = subjects_wb(data)
+            wb['이동수업'].append([2, 1, 'AA', '1,2,3,4', '화학2', '지구과학2', '물리1', '생명과학1'])
+            reencode_key(data, wb, 'subjects')
+        self.mutate = m
+        self.check('H0')
+
+    def test_h0_duplicate_input_row(self):
+        def m(data):
+            wb = subjects_wb(data)
+            wb['국어'].append([1, '국어', '공통국어1', 4, 1, None, '국어2', 4,
+                               None, None, None, None, None, None])
+            reencode_key(data, wb, 'subjects')
+        self.mutate = m
+        self.check('H0')
+
+    # 6. 이동수업의 교사시간표 대조
+    def test_h6_moving_cell_removed(self):
+        def m(data):
+            wb = result_wb(data)
+            ts = wb['교사시간표']
+            self.assertEqual(cell_value(ts, '물리1', slot_label('월', 3)), '2-3 물리학')
+            set_cell(ts, '물리1', slot_label('월', 3), None)  # AC 이동 칸 삭제
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H6')
+        self.assertEqual({v['code'] for v in out['terms']['1']['violations']}, {'H6'})
+
+    def test_h6_unexplained_teacher_cell(self):
+        def m(data):
+            wb = result_wb(data)
+            ts = wb['교사시간표']
+            self.assertEqual(cell_value(ts, '국어1', slot_label('월', 1)), None)
+            set_cell(ts, '국어1', slot_label('월', 1), '1-1 공통국어1')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H6')
+        self.assertEqual({v['code'] for v in out['terms']['1']['violations']}, {'H6'})
+
+    def test_h6_moving_room_number_may_differ(self):
+        # 이동 칸의 앞 숫자는 강의실일 수 있어 학급이 달라도 위반 아님
+        data = load_sample()
+        wb = result_wb(data)
+        set_cell(wb['교사시간표'], '물리1', slot_label('월', 3), '2-1 물리학')
+        reencode(data, wb)
+        out = verify_data(data)
+        self.assertEqual(out['error'], '')
+        self.assertTrue(out['ok'], out['terms']['1']['violations'])
+
+    # 7. 교사시간표의 해석 불가 칸
+    def test_h6_unparseable_cell(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['교사시간표'], '국어1', slot_label('월', 1), '묵묵히 서 계심')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H6')
+
+    # 8. 교시 번호/요일 엄격 대조
+    def test_h5_period_below_one(self):
+        def m(data):
+            wb = result_wb(data)
+            ct = wb['반시간표']
+            ct.cell(row=1, column=40).value = '월 0교시'
+            set_cell(ct, '1-1', '월 0교시', '창체')
+            reencode(data, wb)
+        self.mutate = m
+        self.check('H5')
+
+    def test_h5_day_not_in_grade_periods(self):
+        def m(data):
+            del data['terms']['1']['grade_periods']['1']['화']
+        self.mutate = m
+        self.check('H5')
+
+    # 9. 교사 이름은 쉼표로만 나눈다
+    def test_teacher_split_comma_only(self):
+        def m(data):
+            wb = result_wb(data)
+            set_cell(wb['반시간표'], '1-1', slot_label('월', 2), '공통수학1(수학2/수학3)')
+            reencode(data, wb)
+        self.mutate = m
+        out = self.check('H3')
+        self.assertTrue(any('수학2/수학3' in v['detail']
+                            for v in out['terms']['1']['violations']),
+                        out['terms']['1']['violations'])
+
+    # 11. 잘못된 입력은 추적 없이 오류 문구와 종료 코드 2
+    def test_malformed_toplevel(self):
+        out = verify_data([])
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['error'])
+
+    def test_malformed_terms(self):
+        out = verify_data({'terms': 5})
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['error'])
+
+    def test_malformed_result_bytes(self):
+        data = load_sample()
+        data['terms']['1']['result_bytes'] = '!!!b85 아님!!!'
+        out = verify_data(data)
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['error'])
+        self.assertEqual(out['terms'], {})
+
+    def test_malformed_cli_exit_2(self):
+        cases = ['[]', '{"terms": {}}', '{"terms": 5}']
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, text in enumerate(cases):
+                path = os.path.join(tmp, f'bad{i}.manduy')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify_main([path]), 2, text)
+        data = load_sample()
+        data['terms']['1']['result_bytes'] = '!!!b85 아님!!!'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'badb85.manduy')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(verify_main([path]), 2)
 
 
 if __name__ == '__main__':

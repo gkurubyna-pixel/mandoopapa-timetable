@@ -39,7 +39,7 @@ def _new_folder(workdir, task):
 
 def run_task(task, args, cores=1, workdir=None, echo=True):
     """작업 하나를 끝까지 돌린다. 반환: 결과.json 내용 + folder, returncode."""
-    folder = _new_folder(Path(workdir) if workdir else default_workdir(), task)
+    folder = _new_folder((Path(workdir).resolve() if workdir else default_workdir()), task)
     order = {"task": task, "cores": int(cores), "owner": "cli", "created": time.time(), "args": args}
     (folder / "작업.json").write_text(json.dumps(order, ensure_ascii=False, indent=1), encoding="utf-8")
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
@@ -69,7 +69,24 @@ def run_task(task, args, cores=1, workdir=None, echo=True):
                     proc.kill()
                     print("\n[중지] 강제로 끝냈습니다. 이번 작업의 결과는 없을 수 있습니다.", flush=True)
                     break
-        code = proc.wait()
+        stops_wait = 0
+        while True:
+            try:
+                code = proc.wait()
+                break
+            except KeyboardInterrupt:
+                stops_wait += 1
+                if stops_wait == 1:
+                    (folder / "중지요청").touch()
+                    print("\n[중지] 중지 요청을 보냈습니다. 찾아 둔 결과를 저장하고 끝납니다. 바로 끝내려면 Ctrl+C를 한 번 더 누르세요.", flush=True)
+                else:
+                    proc.kill()
+                    print("\n[중지] 강제로 끝냈습니다. 이번 작업의 결과는 없을 수 있습니다.", flush=True)
+                    try:
+                        code = proc.wait()
+                    except KeyboardInterrupt:
+                        code = proc.returncode
+                    break
         try:
             proc.stdin.close()
         except OSError:

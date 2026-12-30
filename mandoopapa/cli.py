@@ -14,6 +14,7 @@ import importlib.metadata as md
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -45,12 +46,22 @@ def cmd_doctor(args):
         print("  [문제] 파이썬 3.11 이상이 필요합니다(권장 3.12).")
         bad += 1
     for name in PACKAGES:
+        optional = name == "PySide6"
         try:
             print(f"  {name:18} {md.version(name)}")
         except md.PackageNotFoundError:
-            optional = name == "PySide6"
             print(f"  {name:18} 없음" + (" (화면을 쓸 때만 필요)" if optional else "  ← 설치 필요"))
-            bad += 0 if optional else 1
+            if optional:
+                print("  [주의] 화면(gui)을 쓰려면 PySide6가 필요합니다.")
+            else:
+                bad += 1
+            continue
+        if optional:
+            try:
+                __import__(name)
+            except Exception as exc:
+                print(f"  [문제] {name}가 설치되어 있지만 불러오지 못합니다: {exc}")
+                bad += 1
     result = integrity.check()
     if result["official"]:
         print(f"엔진: 공식 배포판과 같음 ({result['engine']})")
@@ -93,7 +104,7 @@ def _step(task, args, cores=1, workdir=None):
 def cmd_demo(args):
     from .examples import School
     _print_engine_notice()
-    base = Path(args.workdir).resolve() if args.workdir else runner.default_workdir() / "가상학교"
+    base = (Path(args.workdir) if args.workdir else runner.default_workdir() / "가상학교").resolve()
     base.mkdir(parents=True, exist_ok=True)
     school = School(base, ["화학", "물리학", "생명과학", "지구과학"], pick=2, classes=4)
     plan, _ = _step("sisu.import", {"curriculum": str(school.curriculum()), "settings": school.settings,
@@ -119,8 +130,9 @@ def cmd_solve(args):
     if not src.is_file():
         print(f"파일이 없습니다: {src}")
         return 2
+    workdir = Path(args.workdir).resolve() if args.workdir else None
     got, folder = _step("timetable.solve", {"manduy": str(src), "semester": args.semester, "seconds": args.seconds,
-                                            "mode": args.mode}, cores=args.cores, workdir=args.workdir)
+                                            "mode": args.mode}, cores=args.cores, workdir=workdir)
     final = got.get("file")
     print(f"\n작업 폴더: {folder}")
     if not final:
@@ -137,6 +149,13 @@ def _verify(path):
 
 def cmd_verify(args):
     return _verify(Path(args.manduy).resolve())
+
+
+def _hide_paths(line):
+    home = str(Path.home())
+    if home and home != "~":
+        line = line.replace(home, "~")
+    return re.sub(r"(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^\\/\s\"']+", "~", line)
 
 
 def cmd_report(args):
@@ -164,8 +183,12 @@ def cmd_report(args):
             lines.append(f"- 성공: {answer.get('ok')} · 종류: {answer.get('kind', '')}")
         except (OSError, ValueError):
             lines.append("- 결과.json 없음")
-        kept = [l for l in last.read_text(encoding="utf-8", errors="replace").splitlines()
-                if l.startswith(("#", "[진행률]", "Traceback", "  File ")) or "Error" in l]
+        kept = []
+        for l in last.read_text(encoding="utf-8", errors="replace").splitlines():
+            if l.startswith(("#", "[진행률]", "Traceback", "  File ")):
+                kept.append(_hide_paths(l))
+            elif re.match(r"^\w*(Error|Exception)\b", l):      # 오류 메시지에는 이름이 들어갈 수 있어 종류만 남긴다
+                kept.append(l.split(":", 1)[0] + ": (내용 생략)")
         lines += ["", "```"] + kept[-40:] + ["```"]
     lines += ["", "학생·교사 이름과 학교 자료는 넣지 않았습니다. 필요하면 가상 자료로 다시 재현해 붙여 주세요."]
     text = "\n".join(lines) + "\n"
@@ -181,7 +204,7 @@ def cmd_gui(args):
     try:
         import PySide6  # noqa: F401
     except ImportError:
-        print("화면을 띄우려면 PySide6가 필요합니다: python -m pip install -r requirements-gui.txt")
+        print(f"화면을 띄우려면 PySide6가 필요합니다.\n  {sys.executable} -m pip install -r requirements-gui.txt\n  또는 scripts/install 을 다시 실행하세요.")
         return 2
     _print_engine_notice()
     return subprocess.call([sys.executable, str(ROOT / GUI[args.program])], cwd=str(ROOT))

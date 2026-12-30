@@ -50,10 +50,14 @@ def load_manifest(path=MANIFEST):
 def check(root=ROOT, manifest=None):
     """{"official": bool, "engine": 이름, "changed": [...], "missing": [...], "added": [...], "error": 문구}"""
     try:
-        manifest = manifest or load_manifest(root / "ENGINE_MANIFEST.json")
+        if manifest is None:
+            manifest = load_manifest(root / "ENGINE_MANIFEST.json")
     except (OSError, ValueError) as exc:
         return {"official": False, "engine": "", "changed": [], "missing": [], "added": [],
                 "error": f"ENGINE_MANIFEST.json을 읽지 못했습니다: {exc}"}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        return {"official": False, "engine": "", "changed": [], "missing": [], "added": [],
+                "error": "ENGINE_MANIFEST.json 구조가 올바르지 않습니다 (schema 1: {\"engine\": ..., \"files\": {이름: 해시}})."}
     expected = manifest.get("files", {})
     changed, missing = [], []
     for name, value in expected.items():

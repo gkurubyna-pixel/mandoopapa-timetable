@@ -13,3 +13,8 @@ if "%~1"=="" (
 ) else (
   .venv\Scripts\python -B -m mandoopapa %*
 )
+if errorlevel 1 (
+  echo 실행에 실패했습니다.
+  pause
+  exit /b 1
+)

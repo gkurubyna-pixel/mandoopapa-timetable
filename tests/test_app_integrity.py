@@ -1,9 +1,14 @@
 """무결성 검사와 검증기 독립성 시험."""
 import ast
+import contextlib
+import io
+import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from mandoopapa import integrity
 
@@ -34,6 +39,80 @@ class IntegrityTest(unittest.TestCase):
             self.assertEqual(got["missing"], ["legacy/정원시수계산기_1.4.py"])
             self.assertEqual(got["added"], ["mandu/stem/extra.py"])
             self.assertIn("수정판", integrity.notice(got))
+
+
+class MalformedManifestTest(unittest.TestCase):
+    def test_malformed_manifest_structure(self):
+        for bad in ([], {"files": []}, {"files": 3}, "nope"):
+            got = integrity.check(ROOT, manifest=bad)
+            self.assertFalse(got["official"], bad)
+            self.assertTrue(got["error"], bad)
+
+
+class RunnerTest(unittest.TestCase):
+    """runner: 상대 workdir 절대화, proc.wait() 중 Ctrl+C 처리."""
+
+    class FakeProc:
+        def __init__(self, wait_exc=None):
+            self.stdout = io.BytesIO(b"hello\n")
+            self.stdin = io.BytesIO()
+            self.returncode = 0
+            self.wait_exc = wait_exc
+            self._wait_calls = 0
+            self.killed = False
+
+        def wait(self):
+            self._wait_calls += 1
+            if self.wait_exc and self._wait_calls <= len(self.wait_exc):
+                raise self.wait_exc[self._wait_calls - 1]
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.mkdtemp()
+        os.chdir(self._tmp)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def run_fake(self, wait_exc=None, workdir="relwork"):
+        import mandoopapa.runner as runner
+        proc = self.FakeProc(wait_exc)
+        with mock.patch.object(runner.subprocess, "Popen", return_value=proc) as popen:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                answer = runner.run_task("demo_task", {}, workdir=workdir, echo=True)
+        return answer, proc, popen, buf
+
+    def test_relative_workdir_is_absolute(self):
+        answer, proc, popen, _ = self.run_fake()
+        folder = Path(answer["folder"])
+        self.assertTrue(folder.is_absolute())
+        self.assertEqual(folder.parent.name, "relwork")
+        self.assertTrue(folder.name.endswith("demo_task"))
+        self.assertTrue((folder / "작업.json").is_file())
+        cmd = popen.call_args[0][0]
+        self.assertTrue(Path(cmd[-1]).is_absolute(), cmd)
+        self.assertEqual(json.loads((folder / "작업.json").read_text(encoding="utf-8"))["task"], "demo_task")
+        self.assertEqual(answer["returncode"], 0)
+        self.assertFalse(proc.killed)
+
+    def test_keyboard_interrupt_during_wait_first_touches_stop_flag(self):
+        answer, proc, _, buf = self.run_fake(wait_exc=[KeyboardInterrupt])
+        self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
+        self.assertFalse(proc.killed)
+        self.assertEqual(answer["returncode"], 0)
+        self.assertIn("[중지]", buf.getvalue())
+
+    def test_keyboard_interrupt_during_wait_second_kills(self):
+        answer, proc, _, _ = self.run_fake(wait_exc=[KeyboardInterrupt, KeyboardInterrupt])
+        self.assertTrue((Path(answer["folder"]) / "중지요청").is_file())
+        self.assertTrue(proc.killed)
+        self.assertEqual(answer["returncode"], -9)
 
 
 class VerifierIndependenceTest(unittest.TestCase):
